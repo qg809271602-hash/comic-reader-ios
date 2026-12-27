@@ -86,6 +86,7 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = FF0000000000000000000002 /* Build configuration list for PBXNativeTarget "ComicReader" */;
 			buildPhases = (
+				CC0000000000000000000004 /* Put Maomao Icon */,
 				CC0000000000000000000002 /* Sources */,
 				CC0000000000000000000001 /* Frameworks */,
 				CC0000000000000000000003 /* Resources */,
@@ -142,6 +143,24 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		CC0000000000000000000004 /* Put Maomao Icon */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+			);
+			name = "Put Maomao Icon";
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "if [ -f \"$SRCROOT/ComicReader/Assets.xcassets/AppIcon-1024.png\" ]; then sips -s format png -z 1024 1024 \"$SRCROOT/ComicReader/Assets.xcassets/AppIcon-1024.png\" --out \"$SRCROOT/ComicReader/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png\"; fi\n";
+		};
+/* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		CC0000000000000000000002 /* Sources */ = {
