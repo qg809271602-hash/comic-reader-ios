@@ -39,3 +39,5 @@
 - `ComicReader.xcodeproj`：Xcode 工程
 - `build-ipa.sh`：Mac 上一键生成未签名 IPA
 - `.github/workflows/build-ipa.yml`：GitHub Actions 云端打包
+
+<!-- 耄耄漫画构建：2026-12-28 -->
