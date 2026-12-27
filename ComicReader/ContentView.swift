@@ -53,7 +53,7 @@ struct ShelfView: View {
                     }
                 }
             }
-            .navigationTitle("本地漫画")
+            .navigationTitle("耄耄漫画")
             .navigationDestination(for: UUID.self) { id in
                 if let comic = store.comics.first(where: { $0.id == id }) {
                     ComicDetailView(comic: comic)
