@@ -40,12 +40,17 @@ enum ImageLoader {
 struct RemoteImage: View {
     let urlString: String?
     var referer: String? = nil
+    var fillWidth: CGFloat? = nil   // manga mode: stretch page to screen width
     @State private var image: UIImage?
     @State private var failed = false
     var body: some View {
         Group {
             if let image {
-                Image(uiImage: image).resizable().scaledToFit()
+                if let fillWidth {
+                    Image(uiImage: image).resizable().scaledToFit().frame(width: fillWidth)
+                } else {
+                    Image(uiImage: image).resizable().scaledToFit()
+                }
             } else if failed {
                 VStack(spacing: 6) {
                     Image(systemName: "photo.badge.exclamationmark").font(.title2)
