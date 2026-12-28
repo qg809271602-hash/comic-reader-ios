@@ -44,20 +44,23 @@ final class LibraryStore: ObservableObject {
     /// Set by the running crawl loop; snapshots its live state to disk.
     private var saveCheckpointNow: (() -> Void)? = nil
 
-    private var fileURL: URL {
+    /// App Documents folder (visible in the Files app as 「耄耄漫画」).
+    /// Files the user drops in there are read directly by path, no
+    /// document picker / security scope involved.
+    nonisolated static var documentsURL: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("library.json")
+    }
+    private var fileURL: URL {
+        Self.documentsURL.appendingPathComponent("library.json")
     }
     nonisolated static var localRoot: URL {
-        let u = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("local", isDirectory: true)
+        let u = documentsURL.appendingPathComponent("local", isDirectory: true)
         try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
         return u
     }
 
     private var checkpointURL: URL {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("crawl-checkpoint.json")
+        Self.documentsURL.appendingPathComponent("crawl-checkpoint.json")
     }
 
     init() {
@@ -434,18 +437,76 @@ final class LibraryStore: ObservableObject {
 
     // MARK: local file import (zip/cbz/pdf/images/folder, LAN, WebDAV, direct link)
 
-    /// Import files picked from the Files app. Returns a human summary.
+    /// Import files picked from the Files app, or sitting in the app's own
+    /// Documents folder. Returns a human summary. Hard timeout: the caller
+    /// always gets a result (success / failure / timeout), never a hang.
     func importFileURLs(_ urls: [URL]) async throws -> String {
-        let scoped = urls.filter { $0.startAccessingSecurityScopedResource() }
-        defer { scoped.forEach { $0.stopAccessingSecurityScopedResource() } }
-        let comics = try await Task.detached(priority: .userInitiated) {
-            try LocalImporter.importURLs(urls)
-        }.value
-        guard !comics.isEmpty else { throw err("没找到可导入的漫画（支持 zip/cbz、PDF、图片、文件夹）") }
+        // Files inside our own Documents are read straight by path; picking
+        // them through the document picker can hand back odd security-scoped
+        // URLs, so normalize those away and only scope-access external ones.
+        let docsPath = Self.documentsURL.standardizedFileURL.path
+        let resolved = urls.map { url -> URL in
+            let path = url.standardizedFileURL.path
+            return path == docsPath || path.hasPrefix(docsPath + "/")
+                ? URL(fileURLWithPath: path) : url
+        }
+        let external = resolved.filter {
+            !$0.standardizedFileURL.path.hasPrefix(docsPath + "/")
+        }
+        let comics = try await Self.withTimeout(190) {
+            let scoped = external.filter { $0.startAccessingSecurityScopedResource() }
+            defer { scoped.forEach { $0.stopAccessingSecurityScopedResource() } }
+            return try await Task.detached(priority: .userInitiated) {
+                // Cooperative deadline inside the engine so a stuck/oversized
+                // pack actually stops instead of spinning forever.
+                try LocalImporter.$deadline.withValue(Date().addingTimeInterval(180)) {
+                    try LocalImporter.importURLs(resolved)
+                }
+            }.value
+        }
+        guard !comics.isEmpty else { throw err("没找到可导入的漫画（支持 zip/cbz、EPUB、PDF、图片、文件夹）") }
         for c in comics.reversed() { comicsInsert(c) }
         save()
         let pages = comics.reduce(0) { $0 + $1.chapters.reduce(0) { $0 + $1.localImages.count } }
         return "导入了 \(comics.count) 本漫画，共 \(pages) 页，已加入书架，去书架看吧"
+    }
+
+    /// Race work against a timer. On timeout the work keeps running in the
+    /// background but its result is discarded (nothing gets inserted), and
+    /// the engine's own deadline stops it shortly after.
+    private nonisolated static func withTimeout<T>(
+        _ seconds: TimeInterval,
+        _ work: @escaping () async throws -> T
+    ) async throws -> T {
+        final class Gate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var done = false
+            func claim() -> Bool {
+                lock.lock(); defer { lock.unlock() }
+                if done { return false }
+                done = true; return true
+            }
+        }
+        let gate = Gate()
+        return try await withCheckedThrowingContinuation { cont in
+            Task {
+                do {
+                    let value = try await work()
+                    if gate.claim() { cont.resume(returning: value) }
+                } catch {
+                    if gate.claim() { cont.resume(throwing: error) }
+                }
+            }
+            Task {
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                if gate.claim() {
+                    cont.resume(throwing: NSError(
+                        domain: "ComicReader", code: 4,
+                        userInfo: [NSLocalizedDescriptionKey:
+                            "导入超时（超过 \(Int(seconds)) 秒），文件可能过大或已损坏。可以把文件放进「文件」App 的耄耄漫画文件夹，再从导入页的「App 文件夹」里点它导入。"]))
+                }
+            }
+        }
     }
 
     /// Import one downloaded / uploaded file's bytes. Returns the comic title.
@@ -819,12 +880,71 @@ enum LocalImporter {
             return "不支持的文件类型：\(name)（支持 zip/cbz、EPUB、PDF、图片）"
         }
     }
-    private static func fail(_ msg: String) -> NSError {
+    static func fail(_ msg: String) -> NSError {
         NSError(domain: "ComicReader", code: 1, userInfo: [NSLocalizedDescriptionKey: msg])
     }
     /// Natural sort: 2.jpg before 10.jpg.
     static func naturalLess(_ a: String, _ b: String) -> Bool {
         a.localizedStandardCompare(b) == .orderedAscending
+    }
+
+    /// Cooperative import deadline, set by LibraryStore.importFileURLs.
+    /// Long loops check it so a pathological pack stops with a clear error
+    /// instead of hanging the import forever.
+    @TaskLocal static var deadline: Date? = nil
+    static func checkDeadline() throws {
+        if let deadline, Date() > deadline {
+            throw fail("导入超时（超过 3 分钟），文件可能过大、嵌套太深或已损坏。请拆小一点，或先解压检查后再导入。")
+        }
+    }
+
+    /// One importable item sitting in the app's Documents folder.
+    struct DocumentsItem: Identifiable {
+        var id: String { url.path }
+        let url: URL
+        let name: String
+        let isDir: Bool
+        let size: Int   // bytes; 0 for folders
+    }
+
+    /// List importable files/folders in the app's own Documents folder
+    /// (what the Files app shows as 「耄耄漫画」), excluding the app's
+    /// internal data. Reading these needs no picker and no security scope,
+    /// which sidesteps picker weirdness with own-container files.
+    static func scanDocuments() -> [DocumentsItem] {
+        let fm = FileManager.default
+        let internalNames: Set<String> = ["local", "library.json", "crawl-checkpoint.json"]
+        func items(in dir: URL, skipInternal: Bool) -> [DocumentsItem] {
+            let urls = (try? fm.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey],
+                options: [.skipsHiddenFiles])) ?? []
+            var out: [DocumentsItem] = []
+            for url in urls {
+                let name = url.lastPathComponent
+                if skipInternal && internalNames.contains(name) { continue }
+                let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
+                let isDir = values?.isDirectory ?? false
+                if isDir {
+                    out.append(DocumentsItem(url: url, name: name, isDir: true, size: 0))
+                } else {
+                    let ext = url.pathExtension.lowercased()
+                    guard isSupportedFile(name) || unsupportedExts.contains(ext) else { continue }
+                    out.append(DocumentsItem(url: url, name: name, isDir: false,
+                                             size: values?.fileSize ?? 0))
+                }
+            }
+            return out
+        }
+        var found = items(in: LibraryStore.documentsURL, skipInternal: true)
+            .filter { $0.name != "Inbox" }
+        // Files shared into the app land in Documents/Inbox; surface them too.
+        let inbox = LibraryStore.documentsURL.appendingPathComponent("Inbox", isDirectory: true)
+        found += items(in: inbox, skipInternal: false)
+        return found.sorted {
+            if $0.isDir != $1.isDir { return $0.isDir }
+            return naturalLess($0.name, $1.name)
+        }
     }
 
     /// One chapter = title + ordered (fileName, data) pages.
@@ -849,6 +969,7 @@ enum LocalImporter {
             try FileManager.default.createDirectory(at: chDir, withIntermediateDirectories: true)
             var names: [String] = []
             for (pi, page) in ch.pages.enumerated() {
+                try checkDeadline()
                 let ext = (page.name as NSString).pathExtension.lowercased()
                 let file = String(format: "%04d.%@", pi + 1, ext.isEmpty ? "jpg" : ext)
                 try page.data.write(to: chDir.appendingPathComponent(file))
@@ -949,6 +1070,7 @@ enum LocalImporter {
             try FileManager.default.createDirectory(at: chDir, withIntermediateDirectories: true)
             var names: [String] = []
             for e in pages {
+                try checkDeadline()
                 do {
                     let raw = try ZipReader.extract(e, from: data)
                     let ext = (e.path as NSString).pathExtension.lowercased()
@@ -957,7 +1079,9 @@ enum LocalImporter {
                     try raw.write(to: chDir.appendingPathComponent(file))
                     names.append("\(sub)/\(file)")
                 } catch {
-                    failures.append("\((e.path as NSString).lastPathComponent)：\(error.localizedDescription)")
+                    if failures.count < 10 {
+                        failures.append("\((e.path as NSString).lastPathComponent)：\(error.localizedDescription)")
+                    }
                 }
             }
             if !names.isEmpty {
@@ -977,34 +1101,52 @@ enum LocalImporter {
         return comic
     }
 
+    /// Shared expansion budget for nested packs: depth alone does not stop
+    /// a pack containing many copies of itself from exploding in memory.
+    final class ByteBudget {
+        var remaining: Int
+        init(_ bytes: Int) { remaining = bytes }
+        func spend(_ bytes: Int) throws {
+            remaining -= bytes
+            guard remaining >= 0 else {
+                throw LocalImporter.fail("压缩包解开后太大了（嵌套展开超过 1GB），请解开几层、拆小一点再导入")
+            }
+        }
+    }
+
     /// Expand a zip/cbz into chapters, recursing into nested zip/cbz/epub
     /// entries (max depth 3). Inner packs group by their file name; loose
     /// images group by folder as usual. Pages are held in memory here.
-    static func zipChapterData(data: Data, depth: Int) throws -> [ChapterData] {
+    static func zipChapterData(data: Data, depth: Int,
+                               budget: ByteBudget = ByteBudget(1_000_000_000)) throws -> [ChapterData] {
         guard depth <= 3 else { throw fail("压缩包嵌套太深（超过 3 层），请解开几层再导入") }
+        try budget.spend(data.count)
         let all = try ZipReader.list(in: data)
         var imageEntries: [(path: String, data: Data)] = []
         var chapters: [ChapterData] = []
         var unsupported = 0
         for e in all.sorted(by: { naturalLess($0.path, $1.path) }) {
+            try checkDeadline()
             let base = (e.path as NSString).lastPathComponent
             if e.path.hasSuffix("/") || e.path.hasPrefix("__MACOSX/")
                 || base.hasPrefix(".") { continue }
             let ext = (e.path as NSString).pathExtension.lowercased()
             if imageExts.contains(ext) {
+                try budget.spend(e.rawSize)
                 if let raw = try? ZipReader.extract(e, from: data) {
                     imageEntries.append((e.path, raw))
                 }
             } else if archiveExts.contains(ext) {
                 let inner = try ZipReader.extract(e, from: data)
                 let innerTitle = (base as NSString).deletingPathExtension
-                for ch in try zipChapterData(data: inner, depth: depth + 1) {
+                for ch in try zipChapterData(data: inner, depth: depth + 1, budget: budget) {
                     let title = ch.title == "全一话" ? innerTitle
                         : "\(innerTitle) · \(ch.title)"
                     chapters.append((title, ch.pages))
                 }
             } else if ext == "epub" {
                 let inner = try ZipReader.extract(e, from: data)
+                try budget.spend(inner.count)
                 let innerTitle = (base as NSString).deletingPathExtension
                 let pages = try epubPages(data: inner)
                 if !pages.isEmpty { chapters.append((innerTitle, pages)) }
@@ -1166,7 +1308,9 @@ enum LocalImporter {
             throw fail("PDF 打不开或没有页面")
         }
         var pages: [(name: String, data: Data)] = []
+        guard doc.pageCount <= 5000 else { throw fail("PDF 页数太多（\(doc.pageCount) 页），请拆分后再导入") }
         for i in 0..<doc.pageCount {
+            try checkDeadline()
             guard let page = doc.page(at: i), let jpg = renderPDFPage(page) else { continue }
             pages.append((String(format: "%04d.jpg", i + 1), jpg))
         }
@@ -1217,6 +1361,7 @@ enum LocalImporter {
         var looseImages: [(name: String, data: Data)] = []
         var unsupported: [String] = []
         for url in urls {
+            try checkDeadline()
             var isDir: ObjCBool = false
             FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
             if isDir.boolValue {
@@ -1259,7 +1404,11 @@ enum LocalImporter {
         var packChapters: [ChapterData] = []
         var unsupported = 0
         let base = folder.path.hasSuffix("/") ? folder.path : folder.path + "/"
+        var scanned = 0
         for case let file as URL in walker {
+            scanned += 1
+            guard scanned <= 100_000 else { throw fail("文件夹里文件太多（超过 10 万个），请拆分后再导入") }
+            try checkDeadline()
             let ext = file.pathExtension.lowercased()
             let rel = file.path.hasPrefix(base) ? String(file.path.dropFirst(base.count))
                                                : file.lastPathComponent
@@ -1345,7 +1494,10 @@ enum ZipReader {
         var i = count - 22
         while i >= floor {
             if data[i] == 0x50, data[i + 1] == 0x4B, data[i + 2] == 0x05, data[i + 3] == 0x06 {
-                eocd = i; break
+                // Real EOCD: its comment length accounts for the file tail.
+                // (The signature can also occur inside file data/comments.)
+                let commentLen = u16(data, i + 20)
+                if i + 22 + commentLen == count { eocd = i; break }
             }
             i -= 1
         }
@@ -1361,16 +1513,22 @@ enum ZipReader {
                 throw fail("Zip64 压缩包目录损坏，无法读取")
             }
             let eocd64 = u64(data, loc + 8)
-            guard eocd64 + 56 <= count, u32(data, eocd64) == 0x06064B50 else {
+            guard eocd64 >= 0, eocd64 <= count - 56, u32(data, eocd64) == 0x06064B50 else {
                 throw fail("Zip64 压缩包目录损坏，无法读取")
             }
             total = u64(data, eocd64 + 32)
             pos = u64(data, eocd64 + 48)
         }
+        // Entry-count cap: a corrupt/hostile directory must not send us
+        // looping (or allocating) forever. Real comic packs are far below.
+        guard total >= 0, total <= 100_000 else {
+            throw fail("zip 条目数异常（\(total) 个），文件可能已损坏")
+        }
         var out: [Entry] = []
-        out.reserveCapacity(min(total, 100_000))
+        out.reserveCapacity(total)
         for _ in 0..<total {
-            guard pos + 46 <= count, u32(data, pos) == 0x02014B50 else {
+            try LocalImporter.checkDeadline()
+            guard pos >= 0, pos <= count - 46, u32(data, pos) == 0x02014B50 else {
                 throw fail("zip 中央目录损坏（第 \(out.count + 1) 个条目处）")
             }
             let flags = u16(data, pos + 8)
@@ -1382,7 +1540,8 @@ enum ZipReader {
             let commentLen = u16(data, pos + 32)
             var localOff = u32(data, pos + 42)
             let nameStart = pos + 46
-            guard nameStart + nameLen + extraLen <= count else {
+            guard nameLen <= count, extraLen <= count, commentLen <= count,
+                  nameStart + nameLen + extraLen + commentLen <= count else {
                 throw fail("zip 中央目录损坏（条目名越界）")
             }
             let name = decodeName(Array(data[nameStart..<(nameStart + nameLen)]), flags: flags)
@@ -1392,6 +1551,7 @@ enum ZipReader {
             let exEnd = ex + extraLen
             while ex + 4 <= exEnd {
                 let tag = u16(data, ex), size = u16(data, ex + 2)
+                guard ex + 4 + size <= exEnd else { break }   // malformed extra field
                 if tag == 0x0001 {
                     var p = ex + 4
                     if rawSize == 0xFFFFFFFF, p + 8 <= exEnd { rawSize = u64(data, p); p += 8 }
@@ -1400,7 +1560,11 @@ enum ZipReader {
                 }
                 ex += 4 + size
             }
-            pos = nameStart + nameLen + extraLen + commentLen
+            let nextPos = nameStart + nameLen + extraLen + commentLen
+            guard nextPos > pos else {
+                throw fail("zip 中央目录损坏（条目位置不前进）")
+            }
+            pos = nextPos
             out.append(Entry(path: name, method: method, flags: flags,
                              compSize: compSize, rawSize: rawSize, localOff: localOff))
         }
@@ -1409,12 +1573,18 @@ enum ZipReader {
 
     static func extract(_ e: Entry, from data: Data) throws -> Data {
         if e.flags & 0x1 != 0 { throw fail("条目已加密，需要密码") }
-        guard e.localOff + 30 <= data.count, u32(data, e.localOff) == 0x04034B50 else {
+        // Overflow-safe bounds (Zip64 fields can clamp to Int.max).
+        guard e.localOff >= 0, e.localOff <= data.count - 30,
+              u32(data, e.localOff) == 0x04034B50 else {
             throw fail("条目数据位置损坏")
         }
         let dataStart = e.localOff + 30 + u16(data, e.localOff + 26) + u16(data, e.localOff + 28)
-        guard dataStart >= 0, dataStart + e.compSize <= data.count else {
+        guard dataStart >= 0, dataStart <= data.count,
+              e.compSize >= 0, e.compSize <= data.count - dataStart else {
             throw fail("条目数据不完整（文件可能没下载全）")
+        }
+        guard e.rawSize >= 0, e.rawSize <= 512 * 1024 * 1024 else {
+            throw fail("条目解开后太大了（\(e.rawSize / 1_048_576) MB），文件可能已损坏")
         }
         let comp = data.subdata(in: dataStart..<(dataStart + e.compSize))
         switch e.method {
