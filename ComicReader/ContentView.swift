@@ -275,6 +275,11 @@ struct ComicDetailView: View {
                     Button("恢复默认封面", role: .destructive) { store.clearCover(comicID: live.id) }
                 }
             }
+            if live.chapters.contains(where: { !$0.url.isEmpty }) {
+                Section("下载到本地") {
+                    downloadControls
+                }
+            }
             Section("章节") {
                 ForEach(live.chapters) { chapter in
                     NavigationLink {
@@ -283,6 +288,10 @@ struct ComicDetailView: View {
                         HStack {
                             Text(chapter.title).lineLimit(1)
                             Spacer()
+                            if !chapter.localImages.isEmpty && !chapter.url.isEmpty {
+                                Label("已下载", systemImage: "arrow.down.circle.fill")
+                                    .font(.caption).foregroundColor(.green)
+                            }
                             chapterProgressLabel(chapter)
                             if chapter.id == live.lastChapterID {
                                 Image(systemName: "bookmark.fill").foregroundColor(.orange).font(.caption)
@@ -296,6 +305,49 @@ struct ComicDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             if !authorLoaded { authorText = live.author ?? ""; authorLoaded = true }
+        }
+    }
+
+    /// Whole-comic download: progress, cancel, resume/retry-failed.
+    /// Already-downloaded chapters are skipped, so the same button
+    /// resumes after cancel and retries only failed chapters.
+    @ViewBuilder var downloadControls: some View {
+        let pending = store.pendingDownloadChapters(live).count
+        let failures = store.downloadFailures[live.id] ?? []
+        if store.isDownloading(live.id) {
+            VStack(alignment: .leading, spacing: 8) {
+                ProgressView(value: store.downloadFraction)
+                Text(store.downloadStatus)
+                    .font(.footnote).foregroundColor(.secondary)
+                Button("取消下载", role: .destructive) { store.cancelDownload() }
+            }
+        } else if pending == 0 {
+            Label("已全部下载到本地，断网也能看", systemImage: "checkmark.circle.fill")
+                .foregroundColor(.green)
+            if store.lastDownloadComicID == live.id, !store.downloadStatus.isEmpty {
+                Text(store.downloadStatus)
+                    .font(.footnote).foregroundColor(.secondary)
+            }
+        } else {
+            Button {
+                store.startDownload(comicID: live.id)
+            } label: {
+                Label(failures.isEmpty
+                      ? "下载全本到本地（还剩 \(pending) 话）"
+                      : "重试失败章节（还剩 \(pending) 话）",
+                      systemImage: "arrow.down.circle")
+            }
+            .disabled(store.downloadingComicID != nil)
+            if store.downloadingComicID != nil {
+                Text("另一本漫画正在下载，等它下完再下这本")
+                    .font(.footnote).foregroundColor(.secondary)
+            } else if store.lastDownloadComicID == live.id,
+                      !store.downloadStatus.isEmpty {
+                Text(store.downloadStatus)
+                    .font(.footnote).foregroundColor(.secondary)
+            }
+            Text("逐话下载到手机本地，断网可看；已下载的章节自动跳过，可断点续下。")
+                .font(.footnote).foregroundColor(.secondary)
         }
     }
 
