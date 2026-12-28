@@ -11,7 +11,7 @@ struct ReaderView: View {
     @State private var loading = true
     @State private var errorText: String? = nil
     @State private var pageIndex = 0
-    @AppStorage("readerMode") private var mode = "scroll"   // scroll | page
+    @AppStorage("readerMode") private var mode = "scroll"   // scroll(条漫) | manga(日漫下滑) | page(翻页)
     @AppStorage("readerTheme") private var theme = "black"   // black | paper
 
     var bg: Color { theme == "paper" ? Color(red: 0.96, green: 0.93, blue: 0.86) : .black }
@@ -38,6 +38,18 @@ struct ReaderView: View {
                         chapterNav.padding(.vertical, 24)
                     }
                 }
+            } else if mode == "manga" {
+                GeometryReader { geo in
+                    ScrollView {
+                        LazyVStack(spacing: 8) {
+                            ForEach(0..<pageCount, id: \.self) { i in
+                                pageView(i, width: geo.size.width)
+                                    .onAppear { pageIndex = i; saveProgress() }
+                            }
+                            chapterNav.padding(.vertical, 24)
+                        }
+                    }
+                }
             } else {
                 TabView(selection: $pageIndex) {
                     ForEach(0..<pageCount, id: \.self) { i in
@@ -52,8 +64,10 @@ struct ReaderView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .navigationBarTrailing) {
-                Button { mode = mode == "scroll" ? "page" : "scroll" } label: {
-                    Image(systemName: mode == "scroll" ? "book.pages" : "arrow.up.arrow.down")
+                Button {
+                    mode = mode == "scroll" ? "manga" : (mode == "manga" ? "page" : "scroll")
+                } label: {
+                    Label(modeTitle, systemImage: modeIcon).font(.caption)
                 }
                 Button { theme = theme == "black" ? "paper" : "black" } label: {
                     Image(systemName: theme == "black" ? "sun.max" : "moon")
@@ -71,13 +85,32 @@ struct ReaderView: View {
         .task(id: chapter.id) { await load() }
     }
 
-    @ViewBuilder func pageView(_ i: Int) -> some View {
+    var modeTitle: String {
+        switch mode {
+        case "manga": return "日漫下滑"
+        case "page": return "翻页"
+        default: return "条漫下滑"
+        }
+    }
+    var modeIcon: String {
+        switch mode {
+        case "manga": return "rectangle.portrait.on.rectangle.portrait"
+        case "page": return "book.pages"
+        default: return "arrow.up.arrow.down"
+        }
+    }
+
+    @ViewBuilder func pageView(_ i: Int, width: CGFloat? = nil) -> some View {
         if i < localFiles.count {
             if let img = UIImage(contentsOfFile: localFiles[i].path) {
-                Image(uiImage: img).resizable().scaledToFit()
+                if let width {
+                    Image(uiImage: img).resizable().scaledToFit().frame(width: width)
+                } else {
+                    Image(uiImage: img).resizable().scaledToFit()
+                }
             }
         } else if i < pageURLs.count {
-            RemoteImage(urlString: pageURLs[i], referer: chapter.url)
+            RemoteImage(urlString: pageURLs[i], referer: chapter.url, fillWidth: width)
         }
     }
 
