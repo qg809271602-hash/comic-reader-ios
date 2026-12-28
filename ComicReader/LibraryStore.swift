@@ -17,6 +17,14 @@ final class LibraryStore: ObservableObject {
     @Published var crawlWaitingNetwork = false
     /// True while the running crawl is paused by the user (never auto-resumes).
     @Published var crawlManuallyPaused = false
+    /// Whole-comic download state (one comic at a time).
+    @Published var downloadingComicID: UUID? = nil
+    @Published var downloadStatus: String = ""
+    @Published var lastDownloadComicID: UUID? = nil
+    @Published var downloadFraction: Double = 0
+    /// Chapters that failed in the last download run, per comic (titles).
+    @Published var downloadFailures: [UUID: [String]] = [:]
+    private var downloadTask: Task<Void, Never>? = nil
 
     // Web-import settings (edited in the 设置 sheet on the 网页导入 tab).
     static let crawlMaxPagesKey = "crawlMaxPages"
@@ -108,7 +116,35 @@ final class LibraryStore: ObservableObject {
     }
 
     // MARK: shelf
+    /// Chapter URLs must survive the catalog -> shelf conversion intact:
+    /// trim, absolutize protocol-relative/relative references against the
+    /// comic page, drop empties, de-dupe by URL keeping order.
+    static func normalizedChapters(_ chapters: [Chapter], base: String) -> [Chapter] {
+        let baseURL = Fetcher.normalize(base)
+        var seen = Set<String>()
+        var out: [Chapter] = []
+        for var ch in chapters {
+            if ch.localImages.isEmpty {
+                let raw = ch.url.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !raw.isEmpty else { continue }
+                if let baseURL, let resolved = Parser.resolveImageURL(raw, base: baseURL) {
+                    ch.url = resolved.absoluteString
+                } else if raw.hasPrefix("//") {
+                    ch.url = "https:" + raw
+                } else {
+                    ch.url = raw
+                }
+                guard !seen.contains(ch.url) else { continue }
+                seen.insert(ch.url)
+            }
+            out.append(ch)
+        }
+        return out
+    }
+
     func addToShelf(_ catalog: CatalogComic) {
+        var catalog = catalog
+        catalog.chapters = Self.normalizedChapters(catalog.chapters, base: catalog.url)
         if let i = comics.firstIndex(where: { $0.sourceURL == catalog.url }) {
             // Chapter ids are regenerated on re-crawl; carry progress over by URL.
             let oldByURL = Dictionary(comics[i].chapters.map { ($0.url, $0.id.uuidString) },
@@ -130,7 +166,19 @@ final class LibraryStore: ObservableObject {
                let new = catalog.chapters.first(where: { $0.url == old.url }) {
                 comics[i].lastChapterID = new.id
             }
-            comics[i].chapters = catalog.chapters
+            // Keep downloaded pages: carry localImages over by chapter URL
+            // so re-adding from the catalog does not lose offline copies.
+            let localByURL = Dictionary(
+                comics[i].chapters.filter { !$0.localImages.isEmpty }
+                    .map { ($0.url, $0.localImages) },
+                uniquingKeysWith: { a, _ in a })
+            comics[i].chapters = catalog.chapters.map { ch in
+                var ch = ch
+                if ch.localImages.isEmpty, let local = localByURL[ch.url] {
+                    ch.localImages = local
+                }
+                return ch
+            }
             comics[i].title = catalog.title
             comics[i].coverURL = catalog.coverURL ?? comics[i].coverURL
             // Fill in a missing author, but never overwrite a manual edit.
@@ -190,17 +238,178 @@ final class LibraryStore: ObservableObject {
         save()
     }
 
+    // MARK: download whole comic to local (offline reading)
+
+    /// Online chapters not yet downloaded for a comic.
+    func pendingDownloadChapters(_ comic: Comic) -> [Chapter] {
+        comic.chapters.filter { $0.localImages.isEmpty && !$0.url.isEmpty }
+    }
+    func isDownloading(_ comicID: UUID) -> Bool { downloadingComicID == comicID }
+
+    func startDownload(comicID: UUID) {
+        guard downloadingComicID == nil else { return }
+        downloadTask = Task { await downloadWholeComic(comicID: comicID) }
+    }
+    func cancelDownload() { downloadTask?.cancel() }
+
+    /// Fetch every not-yet-downloaded chapter serially (pages within a
+    /// chapter at concurrency 3, short pause between chapters) and save
+    /// pages under local/<comicID>/dl-<chapterID>/ as localImages, so the
+    /// reader uses them offline. Already-downloaded chapters are skipped,
+    /// which makes re-running after cancel/failure a resume. A chapter is
+    /// only marked downloaded when every page arrived; partial folders are
+    /// removed and the chapter is recorded in downloadFailures for retry.
+    private func downloadWholeComic(comicID: UUID) async {
+        guard let comic = comics.first(where: { $0.id == comicID }) else { return }
+        let pending = pendingDownloadChapters(comic)
+        guard !pending.isEmpty else {
+            lastDownloadComicID = comicID
+            downloadStatus = "已全部下载到本地，断网也能看"
+            return
+        }
+        downloadingComicID = comicID
+        lastDownloadComicID = comicID
+        downloadFailures[comicID] = []
+        defer {
+            downloadingComicID = nil
+            downloadTask = nil
+        }
+        var failed: [String] = []
+        var donePages = 0
+        for (idx, chapter) in pending.enumerated() {
+            if Task.isCancelled { break }
+            downloadFraction = Double(idx) / Double(pending.count)
+            downloadStatus = "下载中：第 \(idx + 1)/\(pending.count) 话「\(chapter.title)」· 已下 \(donePages) 页"
+            do {
+                let pages = try await downloadChapter(comicID: comicID, chapter: chapter,
+                                                      chapterLabel: "第 \(idx + 1)/\(pending.count) 话",
+                                                      donePagesBefore: donePages)
+                donePages += pages
+            } catch is CancellationError {
+                break
+            } catch {
+                failed.append(chapter.title)
+            }
+            // Be gentle with the site between chapters.
+            try? await Task.sleep(nanoseconds: 300_000_000)
+        }
+        downloadFailures[comicID] = failed
+        if Task.isCancelled {
+            downloadStatus = "已取消下载，已下好的章节保留，再点下载可续下"
+        } else if failed.isEmpty {
+            downloadFraction = 1
+            downloadStatus = "下载完成：共 \(pending.count) 话、\(donePages) 页已存到本地，断网也能看"
+        } else {
+            downloadStatus = "下载结束：\(pending.count - failed.count)/\(pending.count) 话成功，"
+                + "\(failed.count) 话失败（\(failed.prefix(3).joined(separator: "、"))"
+                + "\(failed.count > 3 ? "…" : "")），点重试只补失败的"
+        }
+    }
+
+    /// Download one chapter's pages; returns page count. Throws on any
+    /// failure (no images found, a page missing, write error, cancel).
+    private func downloadChapter(comicID: UUID, chapter: Chapter,
+                                 chapterLabel: String, donePagesBefore: Int) async throws -> Int {
+        guard let url = Fetcher.normalize(chapter.url) else {
+            throw err("章节链接无效")
+        }
+        let fetched = try await Fetcher.fetchHTMLWithFinalURL(url)
+        let imageURLs = Parser.chapterImages(fetched.html, base: fetched.finalURL)
+        guard !imageURLs.isEmpty else { throw err("没抓到图片") }
+        let referer = fetched.finalURL.absoluteString
+
+        // Pages at small concurrency, order preserved.
+        var datas: [Data?] = Array(repeating: nil, count: imageURLs.count)
+        var next = 0
+        while next < imageURLs.count {
+            if Task.isCancelled { throw CancellationError() }
+            let batch = Array(next..<min(next + 3, imageURLs.count))
+            let results = await withTaskGroup(of: (Int, Data?).self) { group in
+                for i in batch {
+                    group.addTask {
+                        (i, await ImageLoader.downloadData(imageURLs[i], referer: referer))
+                    }
+                }
+                var out: [(Int, Data?)] = []
+                for await r in group { out.append(r) }
+                return out
+            }
+            for (i, data) in results { datas[i] = data }
+            next += batch.count
+            downloadStatus = "下载中：\(chapterLabel)「\(chapter.title)」"
+                + " \(min(next, imageURLs.count))/\(imageURLs.count) 页"
+                + " · 已下 \(donePagesBefore + datas.compactMap { $0 }.count) 页"
+        }
+        guard datas.allSatisfy({ $0 != nil }) else {
+            throw err("有页面下载失败")
+        }
+
+        // Write to a temp folder first, then move into place, so a
+        // half-written chapter never looks downloaded.
+        let comicDir = Self.localRoot.appendingPathComponent(comicID.uuidString,
+                                                            isDirectory: true)
+        let folderName = "dl-" + chapter.id.uuidString
+        let finalDir = comicDir.appendingPathComponent(folderName, isDirectory: true)
+        let tempDir = comicDir.appendingPathComponent(folderName + ".tmp",
+                                                     isDirectory: true)
+        let fm = FileManager.default
+        try? fm.removeItem(at: tempDir)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        var names: [String] = []
+        do {
+            for (i, data) in datas.enumerated() {
+                let ext = Self.imageExtension(for: data!, url: imageURLs[i])
+                let file = String(format: "%04d.%@", i + 1, ext)
+                try data!.write(to: tempDir.appendingPathComponent(file))
+                names.append("\(folderName)/\(file)")
+            }
+            try? fm.removeItem(at: finalDir)
+            try fm.moveItem(at: tempDir, to: finalDir)
+        } catch {
+            try? fm.removeItem(at: tempDir)
+            throw error
+        }
+
+        // Mark downloaded: localImages set (reader prefers local), page
+        // count recorded, cover filled from first page if none local yet.
+        if let ci = comics.firstIndex(where: { $0.id == comicID }),
+           let hi = comics[ci].chapters.firstIndex(where: { $0.id == chapter.id }) {
+            comics[ci].chapters[hi].localImages = names
+            if comics[ci].chapterPageCounts == nil { comics[ci].chapterPageCounts = [:] }
+            comics[ci].chapterPageCounts?[chapter.id.uuidString] = names.count
+            if comics[ci].coverLocalFile == nil, let first = names.first {
+                comics[ci].coverLocalFile = first
+            }
+            save()
+        }
+        return names.count
+    }
+
+    private static func imageExtension(for data: Data, url: String) -> String {
+        let head = [UInt8](data.prefix(12))
+        if head.starts(with: [0xFF, 0xD8]) { return "jpg" }
+        if head.starts(with: [0x89, 0x50, 0x4E, 0x47]) { return "png" }
+        if head.starts(with: Array("GIF".utf8)) { return "gif" }
+        if head.count >= 12, Array(head[8..<12]) == Array("WEBP".utf8) { return "webp" }
+        let ext = (url as NSString).pathExtension.lowercased()
+            .components(separatedBy: "?").first ?? ""
+        return ["jpg", "jpeg", "png", "webp", "gif", "avif", "bmp", "heic"]
+            .contains(ext) ? ext : "jpg"
+    }
+
     /// Import one chapter page link as a one-chapter comic. Returns page count.
     func importChapterLink(_ raw: String) async throws -> Int {
         guard let url = Fetcher.normalize(raw) else { throw err("网址格式不对") }
-        let html = try await Fetcher.fetchHTML(url)
-        let images = Parser.chapterImages(html, base: url)
-        guard !images.isEmpty else { throw err("这一页没有找到可导入的图片，网页可能需要登录或限制访问") }
+        let fetched = try await Fetcher.fetchHTMLWithFinalURL(url)
+        let html = fetched.html
+        let pageURL = fetched.finalURL
+        let images = Parser.chapterImages(html, base: pageURL)
+        guard !images.isEmpty else { throw err("这一页没有找到可导入的图片，网页可能需要登录、限制访问，或图片由脚本动态加载") }
         let title = Parser.pageTitle(html)
-        let chapter = Chapter(title: title, url: url.absoluteString,
-                              number: Parser.chapterNumber(title, url: url.absoluteString))
-        addComic(Comic(title: title, coverURL: Parser.metaImage(html, base: url) ?? images.first,
-                       sourceURL: url.absoluteString, author: Parser.author(html),
+        let chapter = Chapter(title: title, url: pageURL.absoluteString,
+                              number: Parser.chapterNumber(title, url: pageURL.absoluteString))
+        addComic(Comic(title: title, coverURL: Parser.metaImage(html, base: pageURL) ?? images.first,
+                       sourceURL: pageURL.absoluteString, author: Parser.author(html),
                        chapters: [chapter],
                        chapterPageCounts: [chapter.id.uuidString: images.count]))
         return images.count
@@ -411,8 +620,11 @@ final class LibraryStore: ObservableObject {
             crawlProgress = Double(visited.count) / Double(max(visited.count + queue.count, 1))
 
             let html: String
+            var pageURL = url
             do {
-                html = try await Fetcher.fetchHTML(url)
+                let fetched = try await Fetcher.fetchHTMLWithFinalURL(url)
+                html = fetched.html
+                pageURL = fetched.finalURL
                 consecutiveNetworkFailures = 0
                 failedSinceSuccess = []
             } catch {
@@ -476,7 +688,7 @@ final class LibraryStore: ObservableObject {
                 persistSite(start: start, catalog: catalog, visited: visited.count, siteName: siteName)
                 snapshot(force: true)
             }
-            let links = Parser.links(html, base: url)
+            let links = Parser.links(html, base: pageURL)
             var chapterLinks: [FoundLink] = []
             var discoveredNew = false
             for link in links {
@@ -505,7 +717,7 @@ final class LibraryStore: ObservableObject {
                 let title = Parser.pageTitle(html)
                 var entry = catalog[key] ?? CatalogComic(title: title, url: key)
                 if entry.title.count < 2 { entry.title = title }
-                entry.coverURL = entry.coverURL ?? Parser.metaImage(html, base: url)
+                entry.coverURL = entry.coverURL ?? Parser.metaImage(html, base: pageURL)
                 if entry.author == nil { entry.author = Parser.author(html) }
                 var byURL = Dictionary(uniqueKeysWithValues: entry.chapters.map { ($0.url, $0) })
                 for cl in uniqueChapters {
