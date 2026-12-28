@@ -101,6 +101,24 @@ struct ShelfView: View {
             ? store.comics.filter { $0.chapters.contains { !$0.localImages.isEmpty } }
             : store.comics
     }
+    /// Same author together: groups sorted by author name (未知作者 last),
+    /// comics inside a group sorted by title.
+    var authorGroups: [(author: String?, comics: [Comic])] {
+        var byAuthor: [String: [Comic]] = [:]
+        var unknown: [Comic] = []
+        for comic in shown {
+            let a = (comic.author ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if a.isEmpty { unknown.append(comic) } else { byAuthor[a, default: []].append(comic) }
+        }
+        func byTitle(_ list: [Comic]) -> [Comic] {
+            list.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        }
+        var groups = byAuthor.keys
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+            .map { (author: Optional($0), comics: byTitle(byAuthor[$0] ?? [])) }
+        if !unknown.isEmpty { groups.append((author: nil, comics: byTitle(unknown))) }
+        return groups
+    }
     var body: some View {
         NavigationStack {
             Group {
@@ -116,22 +134,19 @@ struct ShelfView: View {
                     }.padding()
                 } else {
                     ScrollView {
-                        LazyVGrid(columns: columns, spacing: 16) {
-                            ForEach(shown) { comic in
-                                NavigationLink(value: comic.id) {
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        CoverImage(comic: comic)
-                                            .aspectRatio(3/4, contentMode: .fit)
-                                            .background(Color.secondary.opacity(0.12))
-                                            .cornerRadius(10).clipped()
-                                        Text(comic.title).font(.subheadline).lineLimit(2)
-                                            .foregroundColor(.primary)
-                                        ComicProgressView(comic: comic)
+                        LazyVStack(alignment: .leading, spacing: 20) {
+                            ForEach(authorGroups, id: \.author) { group in
+                                VStack(alignment: .leading, spacing: 10) {
+                                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                        Text(group.author ?? "未知作者")
+                                            .font(.headline)
+                                        Text("\(group.comics.count) 本")
+                                            .font(.caption).foregroundColor(.secondary)
                                     }
-                                }
-                                .contextMenu {
-                                    Button(role: .destructive) { store.deleteComic(comic) } label: {
-                                        Label("从书架删除", systemImage: "trash")
+                                    LazyVGrid(columns: columns, spacing: 16) {
+                                        ForEach(group.comics) { comic in
+                                            shelfCell(comic)
+                                        }
                                     }
                                 }
                             }
@@ -149,10 +164,33 @@ struct ShelfView: View {
     }
 }
 
+extension ShelfView {
+    @ViewBuilder func shelfCell(_ comic: Comic) -> some View {
+        NavigationLink(value: comic.id) {
+            VStack(alignment: .leading, spacing: 6) {
+                CoverImage(comic: comic)
+                    .aspectRatio(3/4, contentMode: .fit)
+                    .background(Color.secondary.opacity(0.12))
+                    .cornerRadius(10).clipped()
+                Text(comic.title).font(.subheadline).lineLimit(2)
+                    .foregroundColor(.primary)
+                ComicProgressView(comic: comic)
+            }
+        }
+        .contextMenu {
+            Button(role: .destructive) { store.deleteComic(comic) } label: {
+                Label("从书架删除", systemImage: "trash")
+            }
+        }
+    }
+}
+
 struct ComicDetailView: View {
     @EnvironmentObject var store: LibraryStore
     let comic: Comic
     @State private var coverItem: PhotosPickerItem? = nil
+    @State private var authorText = ""
+    @State private var authorLoaded = false
     var live: Comic { store.comics.first(where: { $0.id == comic.id }) ?? comic }
     var body: some View {
         List {
@@ -163,6 +201,9 @@ struct ComicDetailView: View {
                         .cornerRadius(8).clipped()
                     VStack(alignment: .leading, spacing: 6) {
                         Text(live.title).font(.headline)
+                        if let author = live.author, !author.isEmpty {
+                            Text("作者：\(author)").font(.subheadline).foregroundColor(.secondary)
+                        }
                         Text("共 \(live.chapters.count) 话").font(.subheadline).foregroundColor(.secondary)
                         ComicProgressView(comic: live, detailed: true)
                         if let lastID = live.lastChapterID,
@@ -172,6 +213,17 @@ struct ComicDetailView: View {
                         }
                     }
                 }
+            }
+            Section("作者") {
+                HStack {
+                    TextField("作者名（可留空）", text: $authorText)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    Button("保存") { store.setAuthor(comicID: live.id, author: authorText) }
+                        .disabled(authorText.trimmingCharacters(in: .whitespaces)
+                                    == (live.author ?? ""))
+                }
+                Text("同一作者的漫画在书架里会排在一起；改完点保存。")
+                    .font(.footnote).foregroundColor(.secondary)
             }
             Section("封面") {
                 PhotosPicker(selection: $coverItem, matching: .images) {
@@ -209,6 +261,9 @@ struct ComicDetailView: View {
         }
         .navigationTitle(live.title)
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            if !authorLoaded { authorText = live.author ?? ""; authorLoaded = true }
+        }
     }
 
     /// Per-chapter progress: checkmark when finished, r/t 页 when partly
