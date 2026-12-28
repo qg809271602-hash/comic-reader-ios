@@ -22,7 +22,7 @@ struct ReaderView: View {
         ZStack {
             bg.ignoresSafeArea()
             if loading {
-                VStack(spacing: 10) { ProgressView(); Text("抓取本话图片中…").foregroundColor(.secondary) }
+                VStack(spacing: 10) { ProgressView(); Text("加载图片中…").foregroundColor(.secondary) }
             } else if let errorText {
                 VStack(spacing: 10) {
                     Image(systemName: "exclamationmark.triangle").font(.title)
@@ -151,7 +151,7 @@ struct ReaderView: View {
             let html = try await Fetcher.fetchHTML(url)
             pageURLs = Parser.chapterImages(html, base: url)
             if pageURLs.isEmpty {
-                errorText = "这一话没抓到图片，可能需要登录或有反爬"
+                errorText = "这一话没有加载到图片，网页可能需要登录或限制访问"
             } else if !ephemeral {
                 store.recordChapterPageCount(comicID: comic.id, chapterID: chapter.id,
                                              totalPages: pageURLs.count)
