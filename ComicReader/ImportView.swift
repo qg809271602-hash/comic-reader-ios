@@ -24,15 +24,15 @@ struct ImportView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("单话链接") {
-                    TextField("粘贴某一话的网址", text: $linkText)
+                Section("网页链接导入") {
+                    TextField("粘贴网页网址，如 example.com/page", text: $linkText)
                         .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
-                    Button(busy ? "抓取中…" : "抓取并加入书架") {
+                    Button(busy ? "导入中…" : "导入并加入书架") {
                         busy = true; status = ""
                         Task {
                             do {
                                 let n = try await store.importChapterLink(linkText)
-                                status = "好了，抓到 \(n) 页，已加入书架"
+                                status = "好了，已导入 \(n) 页并加入书架"
                                 linkText = ""
                             } catch { status = error.localizedDescription }
                             busy = false
@@ -46,7 +46,7 @@ struct ImportView: View {
                         Label("从「文件」导入 zip/cbz、PDF、图片或文件夹",
                               systemImage: "folder.badge.plus")
                     }
-                    Text("压缩包/文件夹里的子文件夹各成一话，图片按文件名顺序排；可多选。")
+                    Text("导入你自己的文件：压缩包/文件夹里的子文件夹各成一话，图片按文件名顺序排；可多选。")
                         .font(.footnote).foregroundColor(.secondary)
                     TextField("漫画名（选图片时用，可留空）", text: $localTitle)
                     PhotosPicker(selection: $pickerItems, matching: .images) {
@@ -71,7 +71,7 @@ struct ImportView: View {
                     if lan.running {
                         Text("电脑浏览器打开：\(lan.address)")
                             .font(.callout).textSelection(.enabled)
-                        Text("选 zip/cbz、PDF 或图片上传，手机会自动导入书架。传完记得关闭。")
+                        Text("选你自己的 zip/cbz、PDF 或图片上传，手机会自动导入书架。传完记得关闭。")
                             .font(.footnote).foregroundColor(.secondary)
                         Button("关闭传书服务", role: .destructive) { lan.stop() }
                     } else {
@@ -135,7 +135,7 @@ struct ImportView: View {
                     Button("清除图片缓存", role: .destructive) {
                         ImageLoader.clearCache(); cacheMB = 0
                     }
-                    Text("读过的页面会缓存在手机里，之后翻页不用再等原站，断网也能看。")
+                    Text("读过的页面会缓存在手机里，之后翻页不用再等来源网页，断网也能看。")
                         .font(.footnote).foregroundColor(.secondary)
                 }
             }
