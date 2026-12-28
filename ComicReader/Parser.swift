@@ -18,7 +18,7 @@ enum Fetcher {
         let (data, resp) = try await URLSession.shared.data(for: req)
         if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
             throw NSError(domain: "ComicReader", code: http.statusCode,
-                          userInfo: [NSLocalizedDescriptionKey: "站点返回 HTTP \(http.statusCode)，可能有反爬或需要登录"])
+                          userInfo: [NSLocalizedDescriptionKey: "网页返回 HTTP \(http.statusCode)，可能需要登录或限制访问"])
         }
         let charset = (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type") ?? ""
         if charset.lowercased().contains("gb") {
