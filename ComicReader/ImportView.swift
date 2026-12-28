@@ -27,8 +27,49 @@ struct ImportView: View {
     @State private var alertTitle = ""
     @State private var alertMessage = ""
     @State private var showAlert = false
+    @State private var documentsItems: [LocalImporter.DocumentsItem] = []
+    @State private var importStartedAt: Date? = nil
     private func presentAlert(_ title: String, _ message: String) {
         alertTitle = title; alertMessage = message; showAlert = true
+    }
+    private func refreshDocuments() {
+        documentsItems = LocalImporter.scanDocuments()
+    }
+    /// Shared file-import path (picker + App 文件夹): immediate feedback,
+    /// busy always cleared, success/failure/timeout all end in an alert.
+    private func runFileImport(_ urls: [URL]) {
+        guard !urls.isEmpty else {
+            status = "没有收到文件，请重新选择"
+            presentAlert("导入失败", status)
+            return
+        }
+        busy = true
+        importStartedAt = Date()
+        status = "已收到文件，导入中…（\(urls.map { $0.lastPathComponent }.joined(separator: "、"))）"
+        Task {
+            do {
+                status = try await store.importFileURLs(urls)
+                busy = false
+                importStartedAt = nil
+                presentAlert("导入成功", status)
+            } catch {
+                status = "导入失败：\(error.localizedDescription)"
+                busy = false
+                importStartedAt = nil
+                presentAlert("导入失败", error.localizedDescription)
+            }
+            refreshDocuments()
+        }
+    }
+    private func documentsIcon(_ item: LocalImporter.DocumentsItem) -> String {
+        if item.isDir { return "folder" }
+        switch item.url.pathExtension.lowercased() {
+        case "zip", "cbz": return "doc.zipper"
+        case "epub": return "book"
+        case "pdf": return "doc.richtext"
+        case "rar", "cbr", "7z", "mobi", "azw", "azw3", "kfx": return "exclamationmark.triangle"
+        default: return "photo"
+        }
     }
 
     var body: some View {
@@ -60,6 +101,7 @@ struct ImportView: View {
                 }
                 Section("本地文件导入") {
                     Button {
+                        status = "已打开文件选择器，选好文件点「打开」；文件已在耄耄漫画文件夹里的话，用下面「App 文件夹」直接点更稳"
                         showFileImporter = true
                     } label: {
                         Label(busy ? "导入中，请稍候…" : "从「文件」导入 zip/cbz、EPUB、PDF、图片或文件夹",
@@ -91,6 +133,38 @@ struct ImportView: View {
                             pickerItems = []
                         }
                     }
+                }
+                Section("App 文件夹") {
+                    Text("把 zip/cbz、EPUB、PDF 或图片文件夹放进「文件」App 的「耄耄漫画」文件夹，这里会直接列出来，点一下就导入书架（不用走文件选择器）。")
+                        .font(.footnote).foregroundColor(.secondary)
+                    if documentsItems.isEmpty {
+                        Text("App 文件夹里还没有可导入的文件")
+                            .font(.footnote).foregroundColor(.secondary)
+                    }
+                    ForEach(documentsItems) { item in
+                        Button {
+                            runFileImport([item.url])
+                        } label: {
+                            HStack {
+                                Image(systemName: documentsIcon(item))
+                                Text(item.name).lineLimit(1).foregroundColor(.primary)
+                                Spacer()
+                                if item.isDir {
+                                    Text("文件夹").font(.caption).foregroundColor(.secondary)
+                                } else if item.size > 0 {
+                                    Text(String(format: "%.1f MB", Double(item.size) / 1_048_576))
+                                        .font(.caption).foregroundColor(.secondary)
+                                }
+                                Image(systemName: "arrow.down.circle")
+                                    .font(.caption).foregroundColor(.secondary)
+                            }
+                        }.disabled(busy)
+                    }
+                    Button {
+                        refreshDocuments()
+                    } label: {
+                        Label("刷新 App 文件夹", systemImage: "arrow.clockwise")
+                    }.disabled(busy)
                 }
                 Section("局域网传书") {
                     if lan.running {
@@ -208,6 +282,12 @@ struct ImportView: View {
                             ProgressView().controlSize(.large)
                             Text(status.isEmpty ? "导入中…" : status)
                                 .font(.callout).multilineTextAlignment(.center)
+                            if let importStartedAt {
+                                TimelineView(.periodic(from: importStartedAt, by: 1)) { context in
+                                    Text("已用时 \(max(0, Int(context.date.timeIntervalSince(importStartedAt)))) 秒")
+                                        .font(.footnote).foregroundColor(.secondary)
+                                }
+                            }
                             Text("大文件解压需要一点时间，请不要关闭 App")
                                 .font(.footnote).foregroundColor(.secondary)
                         }
@@ -223,6 +303,7 @@ struct ImportView: View {
                 Text(alertMessage)
             }
             .onAppear {
+                refreshDocuments()
                 cacheMB = ImageLoader.cacheSizeMB()
                 lan.onImport = { name, data in
                     Task {
@@ -243,23 +324,14 @@ struct ImportView: View {
                                                 UTType(filenameExtension: "mobi") ?? .data,
                                                 UTType(filenameExtension: "azw3") ?? .data],
                           allowsMultipleSelection: true) { result in
+                // Immediate feedback the moment the picker answers, so a
+                // tap on 「打开」 never looks like nothing happened.
                 switch result {
                 case .success(let urls):
-                    guard !urls.isEmpty else { return }
-                    busy = true
-                    status = "导入中…（\(urls.map { $0.lastPathComponent }.joined(separator: "、"))）"
-                    Task {
-                        do {
-                            status = try await store.importFileURLs(urls)
-                            busy = false
-                            presentAlert("导入成功", status)
-                        } catch {
-                            status = "导入失败：\(error.localizedDescription)"
-                            busy = false
-                            presentAlert("导入失败", error.localizedDescription)
-                        }
-                    }
+                    runFileImport(urls)
                 case .failure(let error):
+                    busy = false
+                    importStartedAt = nil
                     status = "选择文件失败：\(error.localizedDescription)"
                     presentAlert("导入失败", status)
                 }
