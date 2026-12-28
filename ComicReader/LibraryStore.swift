@@ -40,7 +40,7 @@ final class LibraryStore: ObservableObject {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("library.json")
     }
-    static var localRoot: URL {
+    nonisolated static var localRoot: URL {
         let u = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("local", isDirectory: true)
         try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
@@ -257,7 +257,7 @@ final class LibraryStore: ObservableObject {
         save()
     }
     /// Local cover file (custom first, else first local page), if it exists on disk.
-    static func coverFileURL(for comic: Comic) -> URL? {
+    nonisolated static func coverFileURL(for comic: Comic) -> URL? {
         let dir = localRoot.appendingPathComponent(comic.id.uuidString, isDirectory: true)
         if let f = comic.coverLocalFile {
             let u = dir.appendingPathComponent(f)
