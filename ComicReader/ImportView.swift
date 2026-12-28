@@ -20,10 +20,25 @@ struct ImportView: View {
     @State private var davStack: [URL] = []
     @State private var davEntries: [DavEntry] = []
     @State private var davBusy = false
+    @State private var alertTitle = ""
+    @State private var alertMessage = ""
+    @State private var showAlert = false
+    private func presentAlert(_ title: String, _ message: String) {
+        alertTitle = title; alertMessage = message; showAlert = true
+    }
 
     var body: some View {
         NavigationStack {
             Form {
+                if busy || !status.isEmpty {
+                    Section {
+                        HStack(spacing: 10) {
+                            if busy { ProgressView() }
+                            Text(status.isEmpty ? "导入中…" : status)
+                                .font(.callout)
+                        }
+                    }
+                }
                 Section("网页链接导入") {
                     TextField("粘贴网页网址，如 example.com/page", text: $linkText)
                         .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
@@ -43,9 +58,9 @@ struct ImportView: View {
                     Button {
                         showFileImporter = true
                     } label: {
-                        Label("从「文件」导入 zip/cbz、PDF、图片或文件夹",
+                        Label(busy ? "导入中，请稍候…" : "从「文件」导入 zip/cbz、PDF、图片或文件夹",
                               systemImage: "folder.badge.plus")
-                    }
+                    }.disabled(busy)
                     Text("导入你自己的文件：压缩包/文件夹里的子文件夹各成一话，图片按文件名顺序排；可多选。")
                         .font(.footnote).foregroundColor(.secondary)
                     TextField("漫画名（选图片时用，可留空）", text: $localTitle)
@@ -54,14 +69,20 @@ struct ImportView: View {
                     }
                     .onChange(of: pickerItems) { items in
                         guard !items.isEmpty else { return }
+                        busy = true; status = "导入图片中…"
                         Task {
                             var datas: [Data] = []
                             for item in items {
                                 if let d = try? await item.loadTransferable(type: Data.self) { datas.append(d) }
                             }
+                            busy = false
                             if !datas.isEmpty {
                                 store.importLocalImages(title: localTitle, datas: datas)
                                 status = "已导入 \(datas.count) 张本地图片，去书架看吧"
+                                presentAlert("导入成功", status)
+                            } else {
+                                status = "图片读取失败，请重试"
+                                presentAlert("导入失败", status)
                             }
                             pickerItems = []
                         }
@@ -123,9 +144,6 @@ struct ImportView: View {
                     Button(busy ? "下载中…" : "下载并加入书架") { downloadDirect() }
                         .disabled(busy || directLink.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
-                if !status.isEmpty {
-                    Section { Text(status).font(.footnote).foregroundColor(.secondary) }
-                }
                 Section("缓存") {
                     HStack {
                         Text("已缓存页面图片")
@@ -140,6 +158,28 @@ struct ImportView: View {
                 }
             }
             .navigationTitle("导入")
+            .overlay {
+                if busy {
+                    ZStack {
+                        Color.black.opacity(0.35).ignoresSafeArea()
+                        VStack(spacing: 12) {
+                            ProgressView().controlSize(.large)
+                            Text(status.isEmpty ? "导入中…" : status)
+                                .font(.callout).multilineTextAlignment(.center)
+                            Text("大文件解压需要一点时间，请不要关闭 App")
+                                .font(.footnote).foregroundColor(.secondary)
+                        }
+                        .padding(24)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                        .padding(.horizontal, 40)
+                    }
+                }
+            }
+            .alert(alertTitle, isPresented: $showAlert) {
+                Button("好", role: .cancel) { }
+            } message: {
+                Text(alertMessage)
+            }
             .onAppear {
                 cacheMB = ImageLoader.cacheSizeMB()
                 lan.onImport = { name, data in
@@ -159,14 +199,23 @@ struct ImportView: View {
                           allowsMultipleSelection: true) { result in
                 switch result {
                 case .success(let urls):
-                    busy = true; status = "导入中…"
+                    guard !urls.isEmpty else { return }
+                    busy = true
+                    status = "导入中…（\(urls.map { $0.lastPathComponent }.joined(separator: "、"))）"
                     Task {
-                        do { status = try await store.importFileURLs(urls) }
-                        catch { status = "导入失败：\(error.localizedDescription)" }
-                        busy = false
+                        do {
+                            status = try await store.importFileURLs(urls)
+                            busy = false
+                            presentAlert("导入成功", status)
+                        } catch {
+                            status = "导入失败：\(error.localizedDescription)"
+                            busy = false
+                            presentAlert("导入失败", error.localizedDescription)
+                        }
                     }
                 case .failure(let error):
                     status = "选择文件失败：\(error.localizedDescription)"
+                    presentAlert("导入失败", status)
                 }
             }
         }
