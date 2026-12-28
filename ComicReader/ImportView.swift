@@ -146,7 +146,7 @@ struct ImportView: View {
                     Task {
                         do {
                             let title = try await store.importData(name: name, data: data)
-                            lan.note("已收到并导入《\(title)》")
+                            lan.note("已收到并导入《\(title)》，去书架看吧")
                         } catch {
                             lan.note("导入 \(name) 失败：\(error.localizedDescription)")
                         }
