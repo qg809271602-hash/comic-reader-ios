@@ -2,6 +2,7 @@ import SwiftUI
 import PhotosUI
 
 struct ContentView: View {
+    @AppStorage("agreedContentNotice") private var agreedContentNotice = false
     var body: some View {
         TabView {
             ShelfView()
@@ -11,9 +12,82 @@ struct ContentView: View {
             ImportView()
                 .tabItem { Label("导入", systemImage: "square.and.arrow.down") }
             SiteCrawlView()
-                .tabItem { Label("抓取", systemImage: "globe") }
+                .tabItem { Label("网页导入", systemImage: "globe") }
+        }
+        .sheet(isPresented: Binding(get: { !agreedContentNotice },
+                                    set: { if !$0 { agreedContentNotice = true } })) {
+            ContentNoticeView { agreedContentNotice = true }
+                .interactiveDismissDisabled()
         }
     }
+}
+
+/// First-launch content notice; shown once until the user agrees.
+struct ContentNoticeView: View {
+    let onAgree: () -> Void
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("内容声明").font(.title2).bold()
+            ScrollView {
+                Text(AppCompliance.firstLaunchNotice)
+                    .font(.body)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            Button("同意") { onAgree() }
+                .buttonStyle(.borderedProminent)
+                .frame(maxWidth: .infinity)
+        }
+        .padding()
+    }
+}
+
+/// Compliance copy, kept in one place. Fill in the complaint email
+/// before public release.
+enum AppCompliance {
+    /// TODO(推广前填写): 版权投诉邮箱。
+    static let copyrightComplaintEmail = "请在推广前填写投诉邮箱"
+
+    static let positioning = """
+    耄耄漫画是一款本地漫画阅读工具，帮助你整理和阅读你自己的漫画文件。
+
+    本应用不提供、不出售任何漫画内容，也不内置任何内容来源。书架中的内容全部来自你自行导入的本地文件、你自己的网盘，或你自行输入网址导入的网页内容。
+    """
+
+    static let userAgreement = """
+    使用本应用即表示你同意以下条款：
+
+    1. 本应用是本地阅读工具，不提供任何漫画内容。
+    2. 你只能导入你拥有权利或已获权利人授权的内容；不得利用本应用获取、复制或传播未经授权的作品。
+    3. 因你导入或使用未经授权内容产生的一切后果与责任，由你自行承担。
+    4. 如你不同意以上条款，请停止使用本应用。
+    """
+
+    static let privacyPolicy = """
+    本应用重视你的隐私：
+
+    1. 书架、阅读进度、导入的文件和缓存图片只保存在你的设备本地，不会上传到任何服务器。
+    2. 本应用不收集账号信息，不做用户追踪，不向第三方出售或共享你的数据。
+    3. 网盘导入时填写的服务器地址和账号保存在设备本地，密码仅在连接期间使用、不落盘保存；连接请求直接发往你填写的服务器。
+    4. 网页导入功能只访问你自行输入的网址。
+    """
+
+    static var copyrightComplaint: String {
+        """
+        如果你是权利人，认为本应用涉及侵犯你的合法权益，请通过以下邮箱联系我们：
+
+        \(copyrightComplaintEmail)
+
+        来信请附上：权利证明、涉嫌侵权内容的具体说明，以及你的联系方式。我们会在核实后及时处理。
+        """
+    }
+
+    static let firstLaunchNotice = """
+    耄耄漫画是本地漫画阅读工具，不提供任何漫画内容，也不内置任何内容来源。
+
+    书架中的内容全部由你自行导入。请只导入你拥有权利或已获权利人授权的内容；因导入或使用未经授权内容产生的一切后果，由你自行承担。
+
+    点「同意」即表示你已阅读并接受用户协议与隐私政策（可在「网页导入」页右上角的设置中查看）。
+    """
 }
 
 // MARK: - Shelf
@@ -37,7 +111,7 @@ struct ShelfView: View {
                         Text(localOnly ? "还没有本地漫画" : "书架还空着").font(.headline)
                         Text(localOnly
                              ? "去「导入」选本地文件、局域网传输\n或网盘下载，漫画会存到这里"
-                             : "去「抓取」贴一个漫画站网址，\n或在「导入」里贴单话链接 / 选本地文件")
+                             : "在「导入」里选自己的本地文件，\n或用「网页导入」导入网页中的图片目录")
                             .multilineTextAlignment(.center).foregroundColor(.secondary).font(.subheadline)
                     }.padding()
                 } else {
