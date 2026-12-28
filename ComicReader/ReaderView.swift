@@ -12,6 +12,7 @@ struct ReaderView: View {
     @State private var pageSizes: [CGSize?] = []   // known pixel sizes (local/cached)
     @State private var loading = true
     @State private var errorText: String? = nil
+    @State private var chapterPageReferer: String? = nil  // final chapter URL after redirects
     @State private var pageIndex = 0              // index into displayPages
     @State private var lastSourceIndex = 0        // for remapping on setting changes
     @AppStorage("readerMode") private var mode = "scroll"   // scroll(条漫) | manga(日漫下滑) | page(翻页)
@@ -193,7 +194,8 @@ struct ReaderView: View {
                             trim: trimMargins, fitHeight: fitHeight && screen != nil,
                             width: width, screen: screen)
         } else if i < pageURLs.count {
-            ReaderPageImage(urlString: pageURLs[i], referer: chapter.url, half: half,
+            ReaderPageImage(urlString: pageURLs[i],
+                            referer: chapterPageReferer ?? chapter.url, half: half,
                             trim: trimMargins, fitHeight: fitHeight && screen != nil,
                             width: width, screen: screen)
         }
@@ -243,18 +245,21 @@ struct ReaderView: View {
             lastSourceIndex = 0
             loading = false; return
         }
-        guard let url = URL(string: chapter.url) else {
-            errorText = "章节链接无效"; loading = false; return
+        guard let url = Fetcher.normalize(chapter.url) else {
+            errorText = "章节链接无效（\(chapter.url)）"; loading = false; return
         }
         do {
-            let html = try await Fetcher.fetchHTML(url)
-            pageURLs = Parser.chapterImages(html, base: url)
+            // Resolve relative image URLs against where redirects landed,
+            // and use that as the Referer the image CDN will check.
+            let fetched = try await Fetcher.fetchHTMLWithFinalURL(url)
+            chapterPageReferer = fetched.finalURL.absoluteString
+            pageURLs = Parser.chapterImages(fetched.html, base: fetched.finalURL)
             // Wide-page splitting for online pages uses already-cached files.
             pageSizes = pageURLs.map {
                 Self.pixelSize(ofFile: ImageLoader.cacheFile(for: $0))
             }
             if pageURLs.isEmpty {
-                errorText = "这一话没有加载到图片，网页可能需要登录或限制访问"
+                errorText = "这一话没抓到图片：网页可能需要登录、限制访问，或图片由脚本动态加载。点重试，或换一话试试。"
             } else if !ephemeral {
                 store.recordChapterPageCount(comicID: comic.id, chapterID: chapter.id,
                                              totalPages: pageURLs.count)
@@ -308,6 +313,7 @@ struct ReaderPageImage: View {
     var screen: CGSize? = nil
     @State private var image: UIImage?
     @State private var failed = false
+    @State private var attempt = 0
 
     private var cacheKey: String {
         "\(file?.path ?? urlString ?? "")|\(half)|\(trim)"
@@ -327,15 +333,21 @@ struct ReaderPageImage: View {
                     Image(uiImage: image).resizable().scaledToFit()
                 }
             } else if failed {
-                VStack(spacing: 6) {
-                    Image(systemName: "photo.badge.exclamationmark").font(.title2)
-                    Text("图片加载失败").font(.caption)
-                }.foregroundColor(.secondary).frame(maxWidth: .infinity, minHeight: 180)
+                Button {
+                    failed = false
+                    attempt += 1
+                } label: {
+                    VStack(spacing: 6) {
+                        Image(systemName: "photo.badge.exclamationmark").font(.title2)
+                        Text("这一页图片下载失败，点这里重试").font(.caption)
+                    }.foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 180)
+                }
             } else {
                 ProgressView().frame(maxWidth: .infinity, minHeight: 180)
             }
         }
-        .task(id: cacheKey) { await loadImage() }
+        .task(id: "\(cacheKey)|\(attempt)") { await loadImage() }
     }
 
     private func loadImage() async {
