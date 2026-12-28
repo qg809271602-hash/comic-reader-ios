@@ -128,13 +128,20 @@ struct ReaderView: View {
         pageIndex = 0
     }
     func saveProgress() {
-        if !ephemeral { store.recordProgress(comicID: comic.id, chapterID: chapter.id, page: pageIndex) }
+        if !ephemeral {
+            store.recordProgress(comicID: comic.id, chapterID: chapter.id,
+                                 page: pageIndex, totalPages: pageCount > 0 ? pageCount : nil)
+        }
     }
     func load() async {
         loading = true; errorText = nil; pageURLs = []; localFiles = []
         if !chapter.localImages.isEmpty {
             let dir = LibraryStore.localRoot.appendingPathComponent(comic.id.uuidString)
             localFiles = chapter.localImages.map { dir.appendingPathComponent($0) }
+            if !ephemeral {
+                store.recordChapterPageCount(comicID: comic.id, chapterID: chapter.id,
+                                             totalPages: localFiles.count)
+            }
             loading = false; return
         }
         guard let url = URL(string: chapter.url) else {
@@ -143,7 +150,12 @@ struct ReaderView: View {
         do {
             let html = try await Fetcher.fetchHTML(url)
             pageURLs = Parser.chapterImages(html, base: url)
-            if pageURLs.isEmpty { errorText = "这一话没抓到图片，可能需要登录或有反爬" }
+            if pageURLs.isEmpty {
+                errorText = "这一话没抓到图片，可能需要登录或有反爬"
+            } else if !ephemeral {
+                store.recordChapterPageCount(comicID: comic.id, chapterID: chapter.id,
+                                             totalPages: pageURLs.count)
+            }
         } catch {
             errorText = error.localizedDescription
         }
