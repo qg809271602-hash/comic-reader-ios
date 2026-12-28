@@ -20,6 +20,10 @@ struct ImportView: View {
     @State private var davStack: [URL] = []
     @State private var davEntries: [DavEntry] = []
     @State private var davBusy = false
+    @AppStorage("opdsServer") private var opdsServer = ""
+    @State private var opdsStack: [URL] = []
+    @State private var opdsEntries: [OpdsEntry] = []
+    @State private var opdsBusy = false
     @State private var alertTitle = ""
     @State private var alertMessage = ""
     @State private var showAlert = false
@@ -58,10 +62,10 @@ struct ImportView: View {
                     Button {
                         showFileImporter = true
                     } label: {
-                        Label(busy ? "导入中，请稍候…" : "从「文件」导入 zip/cbz、PDF、图片或文件夹",
+                        Label(busy ? "导入中，请稍候…" : "从「文件」导入 zip/cbz、EPUB、PDF、图片或文件夹",
                               systemImage: "folder.badge.plus")
                     }.disabled(busy)
-                    Text("导入你自己的文件：压缩包/文件夹里的子文件夹各成一话，图片按文件名顺序排；可多选。")
+                    Text("导入你自己的文件：压缩包/文件夹里的子文件夹各成一话，嵌套的 zip/cbz/EPUB 会自动解开，图片按文件名顺序排；可多选。RAR/7z/MOBI 暂不支持。")
                         .font(.footnote).foregroundColor(.secondary)
                     TextField("漫画名（选图片时用，可留空）", text: $localTitle)
                     PhotosPicker(selection: $pickerItems, matching: .images) {
@@ -92,7 +96,7 @@ struct ImportView: View {
                     if lan.running {
                         Text("电脑浏览器打开：\(lan.address)")
                             .font(.callout).textSelection(.enabled)
-                        Text("选你自己的 zip/cbz、PDF 或图片上传，手机会自动导入书架。传完记得关闭。")
+                        Text("选你自己的 zip/cbz、EPUB、PDF 或图片上传，手机会自动导入书架。传完记得关闭。")
                             .font(.footnote).foregroundColor(.secondary)
                         Button("关闭传书服务", role: .destructive) { lan.stop() }
                     } else {
@@ -138,8 +142,46 @@ struct ImportView: View {
                         }.disabled(davBusy)
                     }
                 }
+                Section("OPDS 书库导入") {
+                    TextField("OPDS 地址，如 https://example.com/opds", text: $opdsServer)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+                    HStack {
+                        Button(opdsBusy ? "连接中…" : "连接并列书目") { opdsConnect() }
+                            .disabled(opdsBusy || opdsServer.trimmingCharacters(in: .whitespaces).isEmpty)
+                        if opdsStack.count > 1 {
+                            Spacer()
+                            Button("返回上级") { opdsBack() }.disabled(opdsBusy)
+                        }
+                    }
+                    ForEach(opdsEntries) { entry in
+                        Button {
+                            if let nav = entry.navURL { opdsEnter(nav) }
+                            else if let dl = entry.downloadURL { opdsDownload(entry, url: dl) }
+                        } label: {
+                            HStack {
+                                Image(systemName: entry.navURL != nil ? "folder" : "book")
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(entry.title).lineLimit(1).foregroundColor(.primary)
+                                    if let author = entry.author, !author.isEmpty {
+                                        Text(author).font(.caption).foregroundColor(.secondary)
+                                    }
+                                }
+                                Spacer()
+                                if entry.navURL != nil {
+                                    Image(systemName: "chevron.right").font(.caption)
+                                        .foregroundColor(.secondary)
+                                } else {
+                                    Image(systemName: "arrow.down.circle").font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                        }.disabled(opdsBusy)
+                    }
+                    Text("连接你自己的 OPDS 书库（如 Kavita、Komga、Calibre），点书目下载导入书架。")
+                        .font(.footnote).foregroundColor(.secondary)
+                }
                 Section("直链下载导入") {
-                    TextField("粘贴 zip/cbz、PDF 或图片的直链", text: $directLink)
+                    TextField("粘贴 zip/cbz、EPUB、PDF 或图片的直链", text: $directLink)
                         .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
                     Button(busy ? "下载中…" : "下载并加入书架") { downloadDirect() }
                         .disabled(busy || directLink.trimmingCharacters(in: .whitespaces).isEmpty)
@@ -194,8 +236,12 @@ struct ImportView: View {
                 }
             }
             .fileImporter(isPresented: $showFileImporter,
-                          allowedContentTypes: [.zip, .pdf, .image, .folder,
-                                                UTType(filenameExtension: "cbz") ?? .data],
+                          allowedContentTypes: [.zip, .pdf, .image, .folder, .epub,
+                                                UTType(filenameExtension: "cbz") ?? .data,
+                                                UTType(filenameExtension: "rar") ?? .data,
+                                                UTType(filenameExtension: "7z") ?? .data,
+                                                UTType(filenameExtension: "mobi") ?? .data,
+                                                UTType(filenameExtension: "azw3") ?? .data],
                           allowsMultipleSelection: true) { result in
                 switch result {
                 case .success(let urls):
@@ -268,6 +314,62 @@ struct ImportView: View {
             davBusy = false
         }
     }
+    // MARK: OPDS actions
+    private func opdsConnect() {
+        var raw = opdsServer.trimmingCharacters(in: .whitespaces)
+        if !raw.contains("://") { raw = "https://" + raw }
+        guard let url = URL(string: raw) else { status = "OPDS 地址格式不对"; return }
+        opdsStack = [url]
+        opdsLoad(url)
+    }
+    private func opdsEnter(_ url: URL) {
+        opdsStack.append(url)
+        opdsLoad(url)
+    }
+    private func opdsBack() {
+        guard opdsStack.count > 1 else { return }
+        opdsStack.removeLast()
+        if let top = opdsStack.last { opdsLoad(top) }
+    }
+    private func opdsLoad(_ url: URL) {
+        opdsBusy = true; status = ""
+        Task {
+            do {
+                opdsEntries = try await OPDS.list(url)
+                if opdsEntries.isEmpty { status = "这个 OPDS 目录里没有可导入的书目" }
+            } catch {
+                status = "OPDS 连接失败：\(error.localizedDescription)"
+                opdsEntries = []
+            }
+            opdsBusy = false
+        }
+    }
+    private func opdsDownload(_ entry: OpdsEntry, url: URL) {
+        opdsBusy = true; status = "下载《\(entry.title)》中…"
+        Task {
+            do {
+                var req = URLRequest(url: url)
+                req.setValue(Fetcher.userAgent, forHTTPHeaderField: "User-Agent")
+                req.timeoutInterval = 120
+                let (data, resp) = try await URLSession.shared.data(for: req)
+                if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+                    throw NSError(domain: "ComicReader", code: http.statusCode,
+                                  userInfo: [NSLocalizedDescriptionKey: "服务器返回 \(http.statusCode)"])
+                }
+                var name = resp.suggestedFilename ?? url.lastPathComponent
+                if (name as NSString).pathExtension.isEmpty {
+                    name = entry.title + "." + (entry.fileExt ?? "zip")
+                }
+                let title = try await store.importData(name: name, data: data)
+                status = "已导入《\(title)》，去书架看吧"
+                presentAlert("导入成功", status)
+            } catch {
+                status = "OPDS 下载导入失败：\(error.localizedDescription)"
+                presentAlert("导入失败", error.localizedDescription)
+            }
+            opdsBusy = false
+        }
+    }
     private func downloadDirect() {
         let raw = directLink.trimmingCharacters(in: .whitespaces)
         guard let url = URL(string: raw), url.scheme != nil else {
@@ -292,6 +394,119 @@ struct ImportView: View {
             }
             busy = false
         }
+    }
+}
+
+// MARK: - OPDS client (Atom feed: navigation + acquisition links)
+
+struct OpdsEntry: Identifiable {
+    let id = UUID()
+    let title: String
+    let author: String?
+    let navURL: URL?        // subsection feed to drill into
+    let downloadURL: URL?   // acquisition link to download
+    let fileExt: String?
+}
+
+enum OPDS {
+    static func list(_ url: URL) async throws -> [OpdsEntry] {
+        var req = URLRequest(url: url)
+        req.setValue(Fetcher.userAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("application/atom+xml, application/xml, text/xml",
+                     forHTTPHeaderField: "Accept")
+        req.timeoutInterval = 60
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+            throw NSError(domain: "ComicReader", code: http.statusCode,
+                          userInfo: [NSLocalizedDescriptionKey:
+                                        "服务器返回 \(http.statusCode)（OPDS 可能需要登录，暂不支持账号密码）"])
+        }
+        let parser = OpdsParser(base: resp.url ?? url)
+        let xml = XMLParser(data: data)
+        xml.shouldProcessNamespaces = true
+        xml.delegate = parser
+        guard xml.parse() else {
+            throw NSError(domain: "ComicReader", code: 3,
+                          userInfo: [NSLocalizedDescriptionKey: "OPDS 目录解析失败，地址可能不对"])
+        }
+        return parser.entries
+    }
+}
+
+final class OpdsParser: NSObject, XMLParserDelegate {
+    private let base: URL
+    var entries: [OpdsEntry] = []
+    private var inEntry = false
+    private var inAuthor = false
+    private var title = ""
+    private var author: String? = nil
+    private var navURL: URL? = nil
+    private var downloadURL: URL? = nil
+    private var fileExt: String? = nil
+    private var text = ""
+    private static let bookExts = ["zip", "cbz", "epub", "pdf"]
+
+    init(base: URL) { self.base = base }
+
+    func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?,
+                qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
+        text = ""
+        switch elementName {
+        case "entry":
+            inEntry = true; title = ""; author = nil
+            navURL = nil; downloadURL = nil; fileExt = nil
+        case "author":
+            inAuthor = true
+        case "link":
+            guard inEntry, let href = attributeDict["href"],
+                  let url = URL(string: href, relativeTo: base)?.absoluteURL else { return }
+            let rel = (attributeDict["rel"] ?? "").lowercased()
+            let type = (attributeDict["type"] ?? "").lowercased()
+            let ext = url.pathExtension.lowercased()
+            if rel.contains("acquisition") || Self.bookExts.contains(ext)
+                || type.contains("epub") || type.contains("zip")
+                || type.contains("pdf") || type.contains("cbz") {
+                // Prefer a format we can actually import.
+                let candidateExt = Self.bookExts.contains(ext) ? ext
+                    : (type.contains("epub") ? "epub"
+                       : type.contains("pdf") ? "pdf"
+                       : type.contains("cbz") ? "cbz" : "zip")
+                if downloadURL == nil {
+                    downloadURL = url; fileExt = candidateExt
+                }
+            } else if type.contains("atom") || rel.contains("subsection")
+                        || rel == "http://opds-spec.org/catalog" {
+                if navURL == nil { navURL = url }
+            }
+        default:
+            break
+        }
+    }
+    func parser(_ parser: XMLParser, foundCharacters string: String) { text += string }
+    func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?,
+                qualifiedName qName: String?) {
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch elementName {
+        case "title":
+            if inEntry, title.isEmpty { title = value }
+        case "name":
+            if inEntry, inAuthor, !value.isEmpty { author = value }
+        case "author":
+            inAuthor = false
+        case "entry":
+            if inEntry, navURL != nil || downloadURL != nil {
+                entries.append(OpdsEntry(
+                    title: title.isEmpty ? "未命名" : title,
+                    author: author,
+                    navURL: downloadURL == nil ? navURL : nil,
+                    downloadURL: downloadURL,
+                    fileExt: fileExt))
+            }
+            inEntry = false
+        default:
+            break
+        }
+        text = ""
     }
 }
 
@@ -576,7 +791,7 @@ final class LANServer: ObservableObject {
         page(title: "耄耄漫画 · 局域网传书", body: """
         <p>选择 zip/cbz、PDF 或图片文件（可多选），点上传就会进手机书架。</p>
         <form method="post" action="/upload" enctype="multipart/form-data">
-        <input type="file" name="file" multiple accept=".zip,.cbz,.pdf,image/*"><br>
+        <input type="file" name="file" multiple accept=".zip,.cbz,.epub,.pdf,image/*"><br>
         <button type="submit">上传到手机</button></form>
         """)
     }
