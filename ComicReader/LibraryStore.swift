@@ -1,5 +1,8 @@
 import Foundation
 import SwiftUI
+import Compression
+import PDFKit
+import Network
 
 @MainActor
 final class LibraryStore: ObservableObject {
@@ -8,9 +11,30 @@ final class LibraryStore: ObservableObject {
     @Published var crawlStatus: String = ""
     @Published var isCrawling = false
     @Published var crawlProgress: Double = 0
+    /// Unfinished crawl saved on disk (survives app kill); shown in SiteCrawlView.
+    @Published var pendingCrawl: CrawlCheckpoint? = nil
+    /// True while the running crawl is auto-paused waiting for the network.
+    @Published var crawlWaitingNetwork = false
+    /// True while the running crawl is paused by the user (never auto-resumes).
+    @Published var crawlManuallyPaused = false
 
-    private var crawlPaused = false
+    // Crawl settings (edited in the 设置 sheet on the 抓取 tab).
+    static let crawlMaxPagesKey = "crawlMaxPages"
+    static let crawlAutoResumeKey = "crawlAutoResumeAfterNetwork"
+    var crawlMaxPagesSetting: Int {
+        let v = UserDefaults.standard.integer(forKey: Self.crawlMaxPagesKey)
+        return v > 0 ? v : 2000
+    }
+    var crawlAutoResumeSetting: Bool {
+        UserDefaults.standard.object(forKey: Self.crawlAutoResumeKey) as? Bool ?? true
+    }
+
     private var crawlCancelled = false
+    private var networkAvailable = true
+    private var networkRecoveredAt: Date? = nil
+    private var pathMonitor: NWPathMonitor? = nil
+    /// Set by the running crawl loop; snapshots its live state to disk.
+    private var saveCheckpointNow: (() -> Void)? = nil
 
     private var fileURL: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -23,7 +47,54 @@ final class LibraryStore: ObservableObject {
         return u
     }
 
-    init() { load() }
+    private var checkpointURL: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("crawl-checkpoint.json")
+    }
+
+    init() {
+        load()
+        pendingCrawl = loadCheckpoint()
+        if let cp = pendingCrawl {
+            crawlStatus = "有未完成的抓取：\(cp.displayName)，已抓 \(cp.visited.count) 页，发现 \(cp.catalog.count) 本，可继续或放弃"
+        }
+        startNetworkMonitor()
+    }
+
+    private func startNetworkMonitor() {
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            let ok = path.status == .satisfied
+            Task { @MainActor in
+                guard let self else { return }
+                if ok && !self.networkAvailable { self.networkRecoveredAt = Date() }
+                self.networkAvailable = ok
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "comicreader.pathmonitor"))
+        pathMonitor = monitor
+    }
+
+    private func loadCheckpoint() -> CrawlCheckpoint? {
+        guard let data = try? Data(contentsOf: checkpointURL) else { return nil }
+        return try? JSONDecoder().decode(CrawlCheckpoint.self, from: data)
+    }
+    private func writeCheckpoint(_ cp: CrawlCheckpoint) {
+        pendingCrawl = cp
+        if let data = try? JSONEncoder().encode(cp) {
+            try? data.write(to: checkpointURL, options: .atomic)
+        }
+    }
+    private func clearCheckpoint() {
+        pendingCrawl = nil
+        try? FileManager.default.removeItem(at: checkpointURL)
+    }
+    /// User abandons the saved unfinished crawl.
+    func abandonPendingCrawl() {
+        guard !isCrawling else { return }
+        clearCheckpoint()
+        crawlStatus = "已放弃未完成的抓取"
+    }
 
     func load() {
         guard let data = try? Data(contentsOf: fileURL),
@@ -91,29 +162,158 @@ final class LibraryStore: ObservableObject {
         addComic(c)
     }
 
+    // MARK: local file import (zip/cbz/pdf/images/folder, LAN, WebDAV, direct link)
+
+    /// Import files picked from the Files app. Returns a human summary.
+    func importFileURLs(_ urls: [URL]) async throws -> String {
+        let scoped = urls.filter { $0.startAccessingSecurityScopedResource() }
+        defer { scoped.forEach { $0.stopAccessingSecurityScopedResource() } }
+        let comics = try await Task.detached(priority: .userInitiated) {
+            try LocalImporter.importURLs(urls)
+        }.value
+        guard !comics.isEmpty else { throw err("没找到可导入的漫画（支持 zip/cbz、PDF、图片、文件夹）") }
+        for c in comics.reversed() { comicsInsert(c) }
+        save()
+        let pages = comics.reduce(0) { $0 + $1.chapters.reduce(0) { $0 + $1.localImages.count } }
+        return "导入了 \(comics.count) 本漫画，共 \(pages) 页，已加入书架"
+    }
+
+    /// Import one downloaded / uploaded file's bytes. Returns the comic title.
+    @discardableResult
+    func importData(name: String, data: Data) async throws -> String {
+        let comic = try await Task.detached(priority: .userInitiated) {
+            try LocalImporter.importData(name: name, data: data)
+        }.value
+        comicsInsert(comic)
+        save()
+        return comic.title
+    }
+
+    private func comicsInsert(_ comic: Comic) { comics.insert(comic, at: 0) }
+
+    // MARK: custom cover
+    func setCover(comicID: UUID, data: Data) {
+        guard let i = comics.firstIndex(where: { $0.id == comicID }),
+              let img = UIImage(data: data),
+              let jpg = img.jpegData(compressionQuality: 0.9) else { return }
+        let dir = Self.localRoot.appendingPathComponent(comicID.uuidString, isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let name = "cover-custom.jpg"
+        try? jpg.write(to: dir.appendingPathComponent(name))
+        comics[i].coverLocalFile = name
+        save()
+    }
+    func clearCover(comicID: UUID) {
+        guard let i = comics.firstIndex(where: { $0.id == comicID }) else { return }
+        comics[i].coverLocalFile = nil
+        save()
+    }
+    /// Local cover file (custom first, else first local page), if it exists on disk.
+    static func coverFileURL(for comic: Comic) -> URL? {
+        let dir = localRoot.appendingPathComponent(comic.id.uuidString, isDirectory: true)
+        if let f = comic.coverLocalFile {
+            let u = dir.appendingPathComponent(f)
+            if FileManager.default.fileExists(atPath: u.path) { return u }
+        }
+        if let first = comic.chapters.first?.localImages.first {
+            let u = dir.appendingPathComponent(first)
+            if FileManager.default.fileExists(atPath: u.path) { return u }
+        }
+        return nil
+    }
+
     private func err(_ msg: String) -> NSError {
         NSError(domain: "ComicReader", code: 0, userInfo: [NSLocalizedDescriptionKey: msg])
     }
 
-    // MARK: whole-site crawl
-    func pauseCrawl() { crawlPaused = true; crawlStatus = "已暂停，点继续接着抓" }
-    func resumeCrawl() { crawlPaused = false }
-    func cancelCrawl() { crawlCancelled = true; crawlPaused = false }
+    // MARK: whole-site crawl (checkpointed: pause / app-kill / network loss all resume)
 
-    func crawlSite(_ raw: String, maxPages: Int = 2000) async {
+    func pauseCrawl() {
+        guard isCrawling else { return }
+        crawlManuallyPaused = true
+        crawlWaitingNetwork = false
+        saveCheckpointNow?()
+        crawlStatus = "已暂停，进度已保存，杀掉 App 回来也能继续"
+    }
+    func resumeCrawl() {
+        crawlManuallyPaused = false
+        crawlWaitingNetwork = false
+    }
+    func cancelCrawl() {
+        crawlCancelled = true
+        crawlManuallyPaused = false
+        crawlWaitingNetwork = false
+    }
+
+    func crawlSite(_ raw: String, maxPages: Int? = nil) async {
         guard !isCrawling else { return }
-        guard let start = Fetcher.normalize(raw), let host = start.host else {
+        guard let start = Fetcher.normalize(raw), start.host != nil else {
             crawlStatus = "网址格式不对"; return
         }
-        isCrawling = true; crawlPaused = false; crawlCancelled = false
-        crawlProgress = 0
-        defer { isCrawling = false }
+        let fresh = CrawlCheckpoint(startURL: start.absoluteString,
+                                    queue: [start.absoluteString], visited: [],
+                                    catalog: [:], failures: 0, maxPages: maxPages ?? crawlMaxPagesSetting,
+                                    sitemapDone: false, savedAt: Date())
+        await runCrawl(fresh)
+    }
 
-        var queue: [URL] = [start]
-        var queued = Set<String>([start.absoluteString])
-        var visited = Set<String>()
-        var catalog: [String: CatalogComic] = [:]   // comic url -> comic
-        var failures = 0
+    /// Continue the saved unfinished crawl from its queue / visited / catalog.
+    func resumePendingCrawl() async {
+        guard !isCrawling, let cp = pendingCrawl else { return }
+        await runCrawl(cp)
+    }
+
+    private func runCrawl(_ initial: CrawlCheckpoint) async {
+        guard let start = URL(string: initial.startURL), let host = start.host else {
+            crawlStatus = "保存的抓取网址无效，已清除"; clearCheckpoint(); return
+        }
+        isCrawling = true
+        crawlCancelled = false
+        crawlManuallyPaused = false
+        crawlWaitingNetwork = false
+        defer {
+            isCrawling = false
+            crawlManuallyPaused = false
+            crawlWaitingNetwork = false
+            saveCheckpointNow = nil
+        }
+
+        var queue: [URL] = initial.queue.compactMap { URL(string: $0) }
+        var visited = Set(initial.visited)
+        var queued = Set(initial.queue).union(visited)
+        var catalog = initial.catalog
+        var failures = initial.failures
+        let maxPages = crawlMaxPagesSetting   // 设置里的上限，续抓也按当前设置
+        var siteName = initial.siteName
+        var sitemapDone = initial.sitemapDone
+        var inFlight: String? = nil
+        var failedSinceSuccess: [String] = []
+        var consecutiveNetworkFailures = 0
+
+        var lastSnapshotAt = Date.distantPast
+        func snapshot(requeueFailed: Bool = false, force: Bool = false) {
+            // Throttle periodic saves: encoding a big catalog every page
+            // would jank the UI. Pause / outage / start always force.
+            if !force && Date().timeIntervalSince(lastSnapshotAt) < 5 { return }
+            lastSnapshotAt = Date()
+            var q = queue.map { $0.absoluteString }
+            var v = visited
+            if requeueFailed {
+                // Pages that failed during the outage get retried first.
+                q = failedSinceSuccess + q
+                v.subtract(failedSinceSuccess)
+            } else if let f = inFlight {
+                q = [f] + q
+                v.remove(f)
+            }
+            writeCheckpoint(CrawlCheckpoint(startURL: initial.startURL, queue: q,
+                                            visited: Array(v), catalog: catalog,
+                                            failures: failures, maxPages: maxPages,
+                                            sitemapDone: sitemapDone, savedAt: Date(),
+                                            siteName: siteName))
+        }
+        saveCheckpointNow = { snapshot(force: true) }
+        snapshot(force: true)   // resumable from the very start
 
         func enqueue(_ u: URL) {
             let key = u.absoluteString
@@ -121,27 +321,103 @@ final class LibraryStore: ObservableObject {
             guard let h = u.host, h == host || h.hasSuffix("." + host) || host.hasSuffix("." + h) else { return }
             queued.insert(key); queue.append(u)
         }
-        // sitemap first, if the site has one
-        if let sm = URL(string: "/sitemap.xml", relativeTo: start)?.absoluteURL,
-           let xml = try? await Fetcher.fetchHTML(sm) {
-            for m in Parser.regex("<loc>([^<]+)</loc>", in: xml) {
-                if let s = Parser.group(m, 1, in: xml), let u = URL(string: Parser.decodeEntities(s)) { enqueue(u) }
+        if !sitemapDone {
+            if let sm = URL(string: "/sitemap.xml", relativeTo: start)?.absoluteURL,
+               let xml = try? await Fetcher.fetchHTML(sm) {
+                for m in Parser.regex("<loc>([^<]+)</loc>", in: xml) {
+                    if let s = Parser.group(m, 1, in: xml), let u = URL(string: Parser.decodeEntities(s)) { enqueue(u) }
+                }
             }
+            sitemapDone = true
+            snapshot(force: true)
         }
 
+        crawlProgress = Double(visited.count) / Double(max(visited.count + queue.count, 1))
+
         while !queue.isEmpty && visited.count < maxPages {
-            if crawlCancelled { crawlStatus = "已取消，已抓到的目录已保存"; break }
-            while crawlPaused && !crawlCancelled { try? await Task.sleep(nanoseconds: 300_000_000) }
+            if crawlCancelled { break }
+            // Manual pause: wait for the user, never auto-resume.
+            while crawlManuallyPaused && !crawlCancelled {
+                try? await Task.sleep(nanoseconds: 300_000_000)
+            }
+            if crawlCancelled { break }
             let url = queue.removeFirst()
             let key = url.absoluteString
             if visited.contains(key) { continue }
             visited.insert(key)
+            inFlight = key
             crawlStatus = "抓取中 \(visited.count) 页 · 已发现 \(catalog.count) 本漫画 · 队列 \(queue.count)"
             crawlProgress = Double(visited.count) / Double(max(visited.count + queue.count, 1))
 
-            guard let html = try? await Fetcher.fetchHTML(url) else { failures += 1; continue }
+            let html: String
+            do {
+                html = try await Fetcher.fetchHTML(url)
+                consecutiveNetworkFailures = 0
+                failedSinceSuccess = []
+            } catch {
+                failures += 1
+                inFlight = nil
+                // Only real network errors count toward an outage; HTTP
+                // errors (403 anti-scrape etc.) just skip the page.
+                if error is URLError {
+                    consecutiveNetworkFailures += 1
+                    failedSinceSuccess.append(key)
+                    if consecutiveNetworkFailures >= 5 && !crawlManuallyPaused {
+                        // Network outage: save everything, wait for recovery.
+                        crawlWaitingNetwork = true
+                        snapshot(requeueFailed: true, force: true)
+                        persistSite(start: start, catalog: catalog, visited: visited.count, siteName: siteName)
+                        crawlStatus = crawlAutoResumeSetting
+                            ? "网络中断，已保存进度（已抓 \(visited.count) 页，发现 \(catalog.count) 本），恢复网络后自动继续"
+                            : "网络中断，已保存进度（已抓 \(visited.count) 页，发现 \(catalog.count) 本），恢复网络后点「继续」接着抓"
+                        let waitStart = Date()
+                        while !crawlCancelled && !crawlManuallyPaused && crawlWaitingNetwork {
+                            let waited = Date().timeIntervalSince(waitStart)
+                            // Network path recovered during the wait -> resume
+                            // after a short grace. If the path never went down
+                            // (site itself unreachable), retry after a backoff
+                            // instead of waiting forever.
+                            if crawlAutoResumeSetting && networkAvailable && waited >= 20 { break }
+                            if crawlAutoResumeSetting && networkAvailable && waited >= 2,
+                               let recovered = networkRecoveredAt, recovered >= waitStart { break }
+                            try? await Task.sleep(nanoseconds: 500_000_000)
+                        }
+                        crawlWaitingNetwork = false
+                        if crawlCancelled { break }
+                        if crawlManuallyPaused {
+                            // User paused during the outage: stay paused,
+                            // failed pages stay queued in the checkpoint.
+                            queue = failedSinceSuccess.compactMap { URL(string: $0) } + queue
+                            visited.subtract(failedSinceSuccess)
+                            failedSinceSuccess = []
+                            consecutiveNetworkFailures = 0
+                            snapshot(force: true)
+                            continue
+                        }
+                        queue = failedSinceSuccess.compactMap { URL(string: $0) } + queue
+                        visited.subtract(failedSinceSuccess)
+                        failedSinceSuccess = []
+                        consecutiveNetworkFailures = 0
+                        crawlStatus = "网络已恢复，继续抓取…"
+                        snapshot(force: true)
+                    }
+                }
+                if visited.count % 10 == 0 {
+                    persistSite(start: start, catalog: catalog, visited: visited.count, siteName: siteName)
+                    snapshot()
+                }
+                continue
+            }
+            inFlight = nil
+            if siteName == nil, let name = Parser.siteName(html, host: host,
+                                          allowTitleFallback: url == start || url.path == "/" || url.path.isEmpty) {
+                siteName = name
+                persistSite(start: start, catalog: catalog, visited: visited.count, siteName: siteName)
+                snapshot(force: true)
+            }
             let links = Parser.links(html, base: url)
             var chapterLinks: [FoundLink] = []
+            var discoveredNew = false
             for link in links {
                 switch Parser.classify(link) {
                 case .chapter: chapterLinks.append(link)
@@ -151,6 +427,7 @@ final class LibraryStore: ObservableObject {
                         let t = Parser.cleanTitle(link.text)
                         if t.count >= 2 {
                             catalog[ck] = CatalogComic(title: t, url: ck, coverURL: link.cover)
+                            discoveredNew = true
                         }
                     } else if catalog[ck]?.coverURL == nil {
                         catalog[ck]?.coverURL = link.cover
@@ -180,28 +457,315 @@ final class LibraryStore: ObservableObject {
                 entry.chapters = Parser.sortChapters(Array(byURL.values))
                 catalog[key] = entry
             }
-            if visited.count % 10 == 0 { persistSite(start: start, catalog: catalog, visited: visited.count) }
+            if visited.count % 10 == 0 || discoveredNew {
+                persistSite(start: start, catalog: catalog, visited: visited.count, siteName: siteName)
+                snapshot()
+            }
         }
 
-        persistSite(start: start, catalog: catalog, visited: visited.count)
-        let total = catalog.values.filter { !$0.chapters.isEmpty }.count
-        if catalog.isEmpty {
-            crawlStatus = "没抓到漫画目录。这个站可能有反爬或需要登录，可以改用「导入」逐话抓链接。"
-        } else if !crawlCancelled {
-            crawlStatus = "抓完了：\(catalog.count) 本漫画（\(total) 本有章节目录），共访问 \(visited.count) 页\(failures > 0 ? "，\(failures) 页失败" : "")"
+        persistSite(start: start, catalog: catalog, visited: visited.count, siteName: siteName)
+        if crawlCancelled {
+            clearCheckpoint()
+            crawlStatus = "已停止，已抓到的目录已保存"
+        } else {
+            clearCheckpoint()
+            let total = catalog.values.filter { !$0.chapters.isEmpty }.count
+            if catalog.isEmpty {
+                crawlStatus = "没抓到漫画目录。这个站可能有反爬或需要登录，可以改用「导入」逐话抓链接。"
+            } else {
+                crawlStatus = "抓完了：\(catalog.count) 本漫画（\(total) 本有章节目录），共访问 \(visited.count) 页\(failures > 0 ? "，\(failures) 页失败" : "")"
+            }
+            crawlProgress = 1
         }
-        crawlProgress = 1
     }
 
-    private func persistSite(start: URL, catalog: [String: CatalogComic], visited: Int) {
+    private func persistSite(start: URL, catalog: [String: CatalogComic], visited: Int,
+                             siteName: String? = nil) {
         let comics = catalog.values.sorted { $0.title < $1.title }
-        let name = start.host ?? start.absoluteString
         if let i = sites.firstIndex(where: { $0.baseURL == start.absoluteString }) {
             sites[i].comics = comics; sites[i].pagesVisited = visited; sites[i].crawledAt = Date()
+            // Upgrade an old domain-only name to the site's own name.
+            if let siteName, !siteName.isEmpty { sites[i].name = siteName }
         } else {
-            sites.insert(SiteCatalog(name: name, baseURL: start.absoluteString,
+            sites.insert(SiteCatalog(name: siteName ?? start.host ?? start.absoluteString,
+                                     baseURL: start.absoluteString,
                                      comics: comics, pagesVisited: visited), at: 0)
         }
         save()
+    }
+}
+
+
+/// Full resumable state of an unfinished whole-site crawl, saved to
+/// Documents/crawl-checkpoint.json so pause / app-kill / network loss
+/// can all continue exactly where the crawl left off.
+struct CrawlCheckpoint: Codable {
+    var startURL: String
+    var queue: [String]
+    var visited: [String]
+    var catalog: [String: CatalogComic]
+    var failures: Int
+    var maxPages: Int
+    var sitemapDone: Bool
+    var savedAt: Date
+    var siteName: String? = nil   // optional so old checkpoints still decode
+    var hostName: String { URL(string: startURL)?.host ?? startURL }
+    var displayName: String { siteName ?? hostName }
+}
+
+// MARK: - Local import engine (nonisolated; safe to run off the main actor)
+
+enum LocalImporter {
+    static let imageExts: Set<String> = ["jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif", "avif"]
+    static let archiveExts: Set<String> = ["zip", "cbz"]
+    static func isSupportedFile(_ name: String) -> Bool {
+        let ext = (name as NSString).pathExtension.lowercased()
+        return imageExts.contains(ext) || archiveExts.contains(ext) || ext == "pdf"
+    }
+    private static func fail(_ msg: String) -> NSError {
+        NSError(domain: "ComicReader", code: 1, userInfo: [NSLocalizedDescriptionKey: msg])
+    }
+    /// Natural sort: 2.jpg before 10.jpg.
+    static func naturalLess(_ a: String, _ b: String) -> Bool {
+        a.localizedStandardCompare(b) == .orderedAscending
+    }
+
+    /// One chapter = title + ordered (fileName, data) pages.
+    typealias ChapterData = (title: String, pages: [(name: String, data: Data)])
+
+    /// Write chapters under localRoot/<newID>/ and build the Comic. Cover = first page.
+    static func makeComic(title: String, chapters: [ChapterData]) throws -> Comic {
+        let usable = chapters.filter { !$0.pages.isEmpty }
+        guard !usable.isEmpty else { throw fail("没有找到图片页面") }
+        var comic = Comic(title: title.isEmpty ? "本地漫画" : title)
+        let dir = LibraryStore.localRoot.appendingPathComponent(comic.id.uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var built: [Chapter] = []
+        for (ci, ch) in usable.enumerated() {
+            let sub = String(format: "%03d", ci + 1)
+            let chDir = dir.appendingPathComponent(sub, isDirectory: true)
+            try FileManager.default.createDirectory(at: chDir, withIntermediateDirectories: true)
+            var names: [String] = []
+            for (pi, page) in ch.pages.enumerated() {
+                let ext = (page.name as NSString).pathExtension.lowercased()
+                let file = String(format: "%04d.%@", pi + 1, ext.isEmpty ? "jpg" : ext)
+                try page.data.write(to: chDir.appendingPathComponent(file))
+                names.append("\(sub)/\(file)")
+            }
+            built.append(Chapter(title: ch.title, localImages: names, number: Double(ci + 1)))
+        }
+        comic.chapters = built
+        comic.coverLocalFile = built.first?.localImages.first
+        return comic
+    }
+
+    /// Group image entries by folder: subfolders become chapters, root images one chapter.
+    /// A single common top folder (typical cbz layout) is stripped first.
+    static func groupChapters(entries: [(path: String, data: Data)], rootTitle: String) -> [ChapterData] {
+        var items = entries
+        let tops = Set(items.map { $0.path.split(separator: "/").first.map(String.init) ?? "" })
+        if tops.count == 1, let top = tops.first, !top.isEmpty,
+           items.allSatisfy({ $0.path.contains("/") }) {
+            items = items.map { (String($0.path.dropFirst(top.count + 1)), $0.data) }
+        }
+        var byFolder: [String: [(name: String, data: Data)]] = [:]
+        for item in items {
+            let parts = item.path.split(separator: "/").map(String.init)
+            guard let file = parts.last else { continue }
+            let folder = parts.dropLast().joined(separator: "/")
+            byFolder[folder, default: []].append((file, item.data))
+        }
+        return byFolder.keys.sorted(by: naturalLess).map { folder in
+            let pages = (byFolder[folder] ?? []).sorted { naturalLess($0.name, $1.name) }
+            let title = folder.isEmpty ? rootTitle : (folder.split(separator: "/").last.map(String.init) ?? folder)
+            return (title, pages)
+        }
+    }
+
+    static func comicFromZip(title: String, data: Data) throws -> Comic {
+        let entries = try ZipReader.entries(in: data)
+            .filter { imageExts.contains(($0.path as NSString).pathExtension.lowercased()) }
+        guard !entries.isEmpty else { throw fail("压缩包里没有图片") }
+        return try makeComic(title: title, chapters: groupChapters(entries: entries, rootTitle: "全一话"))
+    }
+
+    static func comicFromPDF(title: String, data: Data) throws -> Comic {
+        guard let doc = PDFDocument(data: data), doc.pageCount > 0 else {
+            throw fail("PDF 打不开或没有页面")
+        }
+        var pages: [(name: String, data: Data)] = []
+        for i in 0..<doc.pageCount {
+            guard let page = doc.page(at: i), let jpg = renderPDFPage(page) else { continue }
+            pages.append((String(format: "%04d.jpg", i + 1), jpg))
+        }
+        guard !pages.isEmpty else { throw fail("PDF 页面渲染失败") }
+        return try makeComic(title: title, chapters: [("全一话", pages)])
+    }
+
+    private static func renderPDFPage(_ page: PDFPage) -> Data? {
+        let box = page.bounds(for: .mediaBox)
+        guard box.width > 0, box.height > 0 else { return nil }
+        let targetWidth: CGFloat = 1600
+        let scale = targetWidth / box.width
+        let size = CGSize(width: targetWidth, height: box.height * scale)
+        let renderer = UIGraphicsImageRenderer(size: size)
+        let image = renderer.image { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(origin: .zero, size: size))
+            let cg = ctx.cgContext
+            cg.translateBy(x: 0, y: size.height)
+            cg.scaleBy(x: scale, y: -scale)
+            cg.translateBy(x: -box.origin.x, y: -box.origin.y)
+            page.draw(with: .mediaBox, to: cg)
+        }
+        return image.jpegData(compressionQuality: 0.85)
+    }
+
+    /// Single file bytes (LAN upload / WebDAV / direct link).
+    static func importData(name: String, data: Data) throws -> Comic {
+        let ext = (name as NSString).pathExtension.lowercased()
+        let title = (name as NSString).deletingPathExtension
+        if archiveExts.contains(ext) { return try comicFromZip(title: title, data: data) }
+        if ext == "pdf" { return try comicFromPDF(title: title, data: data) }
+        if imageExts.contains(ext) {
+            return try makeComic(title: title, chapters: [("全一话", [(name, data)])])
+        }
+        // Unknown extension: sniff magic bytes.
+        if data.starts(with: [0x50, 0x4B]) { return try comicFromZip(title: title, data: data) }
+        if data.starts(with: Array("%PDF".utf8)) { return try comicFromPDF(title: title, data: data) }
+        throw fail("不支持的文件类型：\(name)（支持 zip/cbz、PDF、图片）")
+    }
+
+    /// Files-app picks: archives/PDFs each become a comic, loose images one comic,
+    /// a folder becomes one comic with subfolders as chapters.
+    static func importURLs(_ urls: [URL]) throws -> [Comic] {
+        var comics: [Comic] = []
+        var looseImages: [(name: String, data: Data)] = []
+        for url in urls {
+            var isDir: ObjCBool = false
+            FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
+            if isDir.boolValue {
+                comics.append(try comicFromFolder(url))
+                continue
+            }
+            let ext = url.pathExtension.lowercased()
+            let title = url.deletingPathExtension().lastPathComponent
+            if archiveExts.contains(ext) {
+                comics.append(try comicFromZip(title: title, data: try Data(contentsOf: url)))
+            } else if ext == "pdf" {
+                comics.append(try comicFromPDF(title: title, data: try Data(contentsOf: url)))
+            } else if imageExts.contains(ext) {
+                looseImages.append((url.lastPathComponent, try Data(contentsOf: url)))
+            }
+        }
+        if !looseImages.isEmpty {
+            let pages = looseImages.sorted { naturalLess($0.name, $1.name) }
+            let title = pages.count == 1
+                ? (pages[0].name as NSString).deletingPathExtension : "本地漫画"
+            comics.append(try makeComic(title: title, chapters: [("全一话", pages)]))
+        }
+        return comics
+    }
+
+    static func comicFromFolder(_ folder: URL) throws -> Comic {
+        let fm = FileManager.default
+        guard let walker = fm.enumerator(at: folder, includingPropertiesForKeys: [.isRegularFileKey],
+                                         options: [.skipsHiddenFiles]) else {
+            throw fail("文件夹读不了")
+        }
+        var entries: [(path: String, data: Data)] = []
+        let base = folder.path.hasSuffix("/") ? folder.path : folder.path + "/"
+        for case let file as URL in walker {
+            guard imageExts.contains(file.pathExtension.lowercased()) else { continue }
+            let rel = file.path.hasPrefix(base) ? String(file.path.dropFirst(base.count))
+                                               : file.lastPathComponent
+            if let data = try? Data(contentsOf: file) { entries.append((rel, data)) }
+        }
+        guard !entries.isEmpty else { throw fail("文件夹里没有图片") }
+        return try makeComic(title: folder.lastPathComponent,
+                             chapters: groupChapters(entries: entries, rootTitle: "全一话"))
+    }
+}
+
+// MARK: - Minimal ZIP reader (stored + deflate, via the central directory)
+
+enum ZipReader {
+    private static func fail(_ msg: String) -> NSError {
+        NSError(domain: "ComicReader", code: 2, userInfo: [NSLocalizedDescriptionKey: msg])
+    }
+    private static func u16(_ d: Data, _ off: Int) -> Int {
+        Int(d[off]) | (Int(d[off + 1]) << 8)
+    }
+    private static func u32(_ d: Data, _ off: Int) -> Int {
+        Int(d[off]) | (Int(d[off + 1]) << 8) | (Int(d[off + 2]) << 16) | (Int(d[off + 3]) << 24)
+    }
+
+    static func entries(in data: Data) throws -> [(path: String, data: Data)] {
+        let bytes = [UInt8](data)
+        guard bytes.count > 22 else { throw fail("不是有效的 zip 文件") }
+        // Find End Of Central Directory (scan backwards, comment up to 64K).
+        var eocd = -1
+        let floor = max(0, bytes.count - 22 - 65536)
+        var i = bytes.count - 22
+        while i >= floor {
+            if bytes[i] == 0x50, bytes[i + 1] == 0x4B, bytes[i + 2] == 0x05, bytes[i + 3] == 0x06 {
+                eocd = i; break
+            }
+            i -= 1
+        }
+        guard eocd >= 0 else { throw fail("不是有效的 zip 文件") }
+        let count = u16(data, eocd + 10)
+        var pos = u32(data, eocd + 16)
+        var out: [(path: String, data: Data)] = []
+        for _ in 0..<count {
+            guard pos + 46 <= bytes.count, u32(data, pos) == 0x02014B50 else { break }
+            let method = u16(data, pos + 10)
+            let compSize = u32(data, pos + 20)
+            let rawSize = u32(data, pos + 24)
+            let nameLen = u16(data, pos + 28)
+            let extraLen = u16(data, pos + 30)
+            let commentLen = u16(data, pos + 32)
+            let localOff = u32(data, pos + 42)
+            let nameStart = pos + 46
+            guard nameStart + nameLen <= bytes.count else { break }
+            let nameBytes = Array(bytes[nameStart..<(nameStart + nameLen)])
+            let name = String(bytes: nameBytes, encoding: .utf8)
+                ?? String(bytes: nameBytes, encoding: .isoLatin1) ?? ""
+            pos = nameStart + nameLen + extraLen + commentLen
+            if name.hasSuffix("/") || name.hasPrefix("__MACOSX/")
+                || (name as NSString).lastPathComponent.hasPrefix(".") { continue }
+            guard compSize != 0xFFFFFFFF, rawSize != 0xFFFFFFFF else {
+                throw fail("暂不支持 Zip64 大压缩包")
+            }
+            // Local header: data follows its own name/extra lengths.
+            guard localOff + 30 <= bytes.count, u32(data, localOff) == 0x04034B50 else { continue }
+            let dataStart = localOff + 30 + u16(data, localOff + 26) + u16(data, localOff + 28)
+            guard dataStart + compSize <= bytes.count else { continue }
+            let comp = data.subdata(in: dataStart..<(dataStart + compSize))
+            switch method {
+            case 0:
+                out.append((name, comp))
+            case 8:
+                if let raw = inflate(comp, rawSize: rawSize) { out.append((name, raw)) }
+            default:
+                continue   // bzip2/lzma etc. not supported; skip entry
+            }
+        }
+        return out
+    }
+
+    /// Raw DEFLATE via Compression (COMPRESSION_ZLIB decodes the raw stream zip uses).
+    private static func inflate(_ comp: Data, rawSize: Int) -> Data? {
+        guard rawSize > 0 else { return Data() }
+        var dst = Data(count: rawSize)
+        let written = dst.withUnsafeMutableBytes { dstPtr -> Int in
+            comp.withUnsafeBytes { srcPtr -> Int in
+                guard let d = dstPtr.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                      let s = srcPtr.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return 0 }
+                return compression_decode_buffer(d, rawSize, s, comp.count, nil, COMPRESSION_ZLIB)
+            }
+        }
+        guard written == rawSize else { return nil }
+        return dst
     }
 }
