@@ -133,9 +133,12 @@ final class LibraryStore: ObservableObject {
             comics[i].chapters = catalog.chapters
             comics[i].title = catalog.title
             comics[i].coverURL = catalog.coverURL ?? comics[i].coverURL
+            // Fill in a missing author, but never overwrite a manual edit.
+            if (comics[i].author ?? "").isEmpty { comics[i].author = catalog.author }
         } else {
             comics.insert(Comic(title: catalog.title, coverURL: catalog.coverURL,
-                                sourceURL: catalog.url, chapters: catalog.chapters), at: 0)
+                                sourceURL: catalog.url, author: catalog.author,
+                                chapters: catalog.chapters), at: 0)
         }
         save()
     }
@@ -146,6 +149,13 @@ final class LibraryStore: ObservableObject {
         save()
     }
     func deleteSite(_ site: SiteCatalog) { sites.removeAll { $0.id == site.id }; save() }
+    /// Manual author edit from the detail page; empty clears it.
+    func setAuthor(comicID: UUID, author: String) {
+        guard let i = comics.firstIndex(where: { $0.id == comicID }) else { return }
+        let t = author.trimmingCharacters(in: .whitespacesAndNewlines)
+        comics[i].author = t.isEmpty ? nil : t
+        save()
+    }
     /// Record where the reader is, how far this chapter has been read
     /// (furthest page, only grows), and the chapter's total page count
     /// once known. `page` is 0-based.
@@ -190,13 +200,16 @@ final class LibraryStore: ObservableObject {
         let chapter = Chapter(title: title, url: url.absoluteString,
                               number: Parser.chapterNumber(title, url: url.absoluteString))
         addComic(Comic(title: title, coverURL: Parser.metaImage(html, base: url) ?? images.first,
-                       sourceURL: url.absoluteString, chapters: [chapter],
+                       sourceURL: url.absoluteString, author: Parser.author(html),
+                       chapters: [chapter],
                        chapterPageCounts: [chapter.id.uuidString: images.count]))
         return images.count
     }
 
     func importLocalImages(title: String, datas: [Data]) {
-        let comic = Comic(title: title.isEmpty ? "本地漫画" : title)
+        let parsed = Parser.authorFromName(title)
+        let comic = Comic(title: parsed.title.isEmpty ? "本地漫画" : parsed.title,
+                          author: parsed.author)
         let dir = Self.localRoot.appendingPathComponent(comic.id.uuidString, isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         var names: [String] = []
@@ -493,6 +506,7 @@ final class LibraryStore: ObservableObject {
                 var entry = catalog[key] ?? CatalogComic(title: title, url: key)
                 if entry.title.count < 2 { entry.title = title }
                 entry.coverURL = entry.coverURL ?? Parser.metaImage(html, base: url)
+                if entry.author == nil { entry.author = Parser.author(html) }
                 var byURL = Dictionary(uniqueKeysWithValues: entry.chapters.map { ($0.url, $0) })
                 for cl in uniqueChapters {
                     let cu = cl.url.absoluteString
@@ -529,7 +543,14 @@ final class LibraryStore: ObservableObject {
 
     private func persistSite(start: URL, catalog: [String: CatalogComic], visited: Int,
                              siteName: String? = nil) {
-        let comics = catalog.values.sorted { $0.title < $1.title }
+        // Same author together (unknown author last), then by title.
+        let comics = catalog.values.sorted {
+            let a = ($0.author ?? "").trimmingCharacters(in: .whitespaces)
+            let b = ($1.author ?? "").trimmingCharacters(in: .whitespaces)
+            if a.isEmpty != b.isEmpty { return b.isEmpty }
+            if a != b { return a.localizedStandardCompare(b) == .orderedAscending }
+            return $0.title.localizedStandardCompare($1.title) == .orderedAscending
+        }
         if let i = sites.firstIndex(where: { $0.baseURL == start.absoluteString }) {
             sites[i].comics = comics; sites[i].pagesVisited = visited; sites[i].crawledAt = Date()
             // Upgrade an old domain-only name to the site's own name.
@@ -582,10 +603,15 @@ enum LocalImporter {
     typealias ChapterData = (title: String, pages: [(name: String, data: Data)])
 
     /// Write chapters under localRoot/<newID>/ and build the Comic. Cover = first page.
-    static func makeComic(title: String, chapters: [ChapterData]) throws -> Comic {
+    static func makeComic(title: String, chapters: [ChapterData],
+                          author: String? = nil) throws -> Comic {
         let usable = chapters.filter { !$0.pages.isEmpty }
         guard !usable.isEmpty else { throw fail("没有找到图片页面") }
-        var comic = Comic(title: title.isEmpty ? "本地漫画" : title)
+        // Local imports: 「[作者] 标题」「作者 - 标题」file/folder names
+        // carry the author; parse it out so the shelf can group by author.
+        let parsed = Parser.authorFromName(title)
+        var comic = Comic(title: parsed.title.isEmpty ? "本地漫画" : parsed.title,
+                          author: author ?? parsed.author)
         let dir = LibraryStore.localRoot.appendingPathComponent(comic.id.uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         var built: [Chapter] = []
