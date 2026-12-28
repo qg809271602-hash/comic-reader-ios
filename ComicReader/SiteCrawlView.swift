@@ -172,7 +172,18 @@ struct CatalogView: View {
     var site: SiteCatalog? { store.sites.first(where: { $0.id == siteID }) }
     var filtered: [CatalogComic] {
         let all = site?.comics ?? []
-        return query.isEmpty ? all : all.filter { $0.title.localizedCaseInsensitiveContains(query) }
+        let matched = query.isEmpty ? all : all.filter {
+            $0.title.localizedCaseInsensitiveContains(query)
+                || ($0.author ?? "").localizedCaseInsensitiveContains(query)
+        }
+        // Same author together (unknown author last), then by title.
+        return matched.sorted {
+            let a = ($0.author ?? "").trimmingCharacters(in: .whitespaces)
+            let b = ($1.author ?? "").trimmingCharacters(in: .whitespaces)
+            if a.isEmpty != b.isEmpty { return b.isEmpty }
+            if a != b { return a.localizedStandardCompare(b) == .orderedAscending }
+            return $0.title.localizedStandardCompare($1.title) == .orderedAscending
+        }
     }
     var body: some View {
         List {
@@ -192,6 +203,10 @@ struct CatalogView: View {
                         .cornerRadius(6).clipped()
                     VStack(alignment: .leading, spacing: 3) {
                         Text(comic.title).lineLimit(2)
+                        if let author = comic.author, !author.isEmpty {
+                            Text("作者：\(author)").font(.caption).foregroundColor(.secondary)
+                                .lineLimit(1)
+                        }
                         Text(comic.chapters.isEmpty ? "暂无章节目录" : "\(comic.chapters.count) 话")
                             .font(.caption).foregroundColor(.secondary)
                     }
@@ -218,6 +233,9 @@ struct CatalogComicView: View {
                         .cornerRadius(8).clipped()
                     VStack(alignment: .leading, spacing: 8) {
                         Text(comic.title).font(.headline)
+                        if let author = comic.author, !author.isEmpty {
+                            Text("作者：\(author)").font(.subheadline).foregroundColor(.secondary)
+                        }
                         Text("共 \(comic.chapters.count) 话").font(.subheadline).foregroundColor(.secondary)
                         Button(added ? "已加入书架 ✓" : "加入书架") {
                             store.addToShelf(comic); added = true
@@ -229,7 +247,8 @@ struct CatalogComicView: View {
                 ForEach(comic.chapters) { chapter in
                     NavigationLink {
                         ReaderView(comic: Comic(title: comic.title, coverURL: comic.coverURL,
-                                                sourceURL: comic.url, chapters: comic.chapters),
+                                                sourceURL: comic.url, author: comic.author,
+                                                chapters: comic.chapters),
                                    chapter: chapter, ephemeral: true)
                     } label: { Text(chapter.title).lineLimit(1) }
                 }
