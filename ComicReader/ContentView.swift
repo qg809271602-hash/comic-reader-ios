@@ -52,7 +52,7 @@ struct ShelfView: View {
                                             .cornerRadius(10).clipped()
                                         Text(comic.title).font(.subheadline).lineLimit(2)
                                             .foregroundColor(.primary)
-                                        Text("\(comic.chapters.count) 话").font(.caption).foregroundColor(.secondary)
+                                        ComicProgressView(comic: comic)
                                     }
                                 }
                                 .contextMenu {
@@ -90,6 +90,7 @@ struct ComicDetailView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(live.title).font(.headline)
                         Text("共 \(live.chapters.count) 话").font(.subheadline).foregroundColor(.secondary)
+                        ComicProgressView(comic: live, detailed: true)
                         if let lastID = live.lastChapterID,
                            let ch = live.chapters.first(where: { $0.id == lastID }) {
                             Text("上次读到：\(ch.title) 第 \(live.lastPage + 1) 页")
@@ -123,6 +124,7 @@ struct ComicDetailView: View {
                         HStack {
                             Text(chapter.title).lineLimit(1)
                             Spacer()
+                            chapterProgressLabel(chapter)
                             if chapter.id == live.lastChapterID {
                                 Image(systemName: "bookmark.fill").foregroundColor(.orange).font(.caption)
                             }
@@ -133,6 +135,61 @@ struct ComicDetailView: View {
         }
         .navigationTitle(live.title)
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    /// Per-chapter progress: checkmark when finished, r/t 页 when partly
+    /// read, total pages when known but untouched, nothing when unknown.
+    @ViewBuilder func chapterProgressLabel(_ chapter: Chapter) -> some View {
+        let read = live.readPages(of: chapter)
+        let total = live.totalPages(of: chapter)
+        if let total, total > 0, read >= total {
+            Label("读完", systemImage: "checkmark.circle.fill")
+                .font(.caption).foregroundColor(.green)
+        } else if read > 0 {
+            Text(total != nil ? "\(read)/\(total!) 页" : "已读 \(read) 页")
+                .font(.caption).foregroundColor(.secondary)
+        } else if let total, total > 0 {
+            Text("\(total) 页").font(.caption).foregroundColor(.secondary)
+        }
+    }
+}
+
+// MARK: - Reading progress (bar + 已读 X/Y 页 · Z%, with fallbacks)
+struct ComicProgressView: View {
+    let comic: Comic
+    var detailed = false
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            if let fraction = comic.progressFraction {
+                ProgressView(value: fraction)
+                    .progressViewStyle(.linear)
+                    .tint(.orange)
+                Text(progressText)
+                    .font(detailed ? .subheadline : .caption)
+                    .foregroundColor(.secondary).lineLimit(1)
+            } else {
+                Text(progressText)
+                    .font(detailed ? .subheadline : .caption)
+                    .foregroundColor(.secondary).lineLimit(1)
+            }
+        }
+    }
+    var progressText: String {
+        let read = comic.totalReadPages
+        if comic.allPageCountsKnown, comic.knownTotalPages > 0 {
+            if read == 0 { return "共 \(comic.knownTotalPages) 页 · 未读" }
+            let pct = Int((Double(read) / Double(comic.knownTotalPages) * 100).rounded())
+            return "已读 \(read)/\(comic.knownTotalPages) 页 · \(pct)%"
+        }
+        if comic.hasStartedReading {
+            if let n = comic.lastChapterNumber {
+                return read > 0
+                    ? "共 \(comic.chapters.count) 话 · 读到第 \(n) 话 · 已读 \(read) 页"
+                    : "共 \(comic.chapters.count) 话 · 读到第 \(n) 话"
+            }
+            return "共 \(comic.chapters.count) 话 · 已读 \(read) 页"
+        }
+        return "共 \(comic.chapters.count) 话 · 未读"
     }
 }
 
