@@ -12,6 +12,7 @@ struct Comic: Identifiable, Codable, Hashable {
     var id: UUID = UUID()
     var title: String
     var coverURL: String? = nil
+    var coverLocalFile: String? = nil   // relative path under Documents/local/<comicID>/
     var sourceURL: String? = nil
     var chapters: [Chapter] = []
     var addedAt: Date = Date()
