@@ -3,6 +3,8 @@ import PhotosUI
 
 struct ContentView: View {
     @AppStorage("agreedContentNotice") private var agreedContentNotice = false
+    @AppStorage("privacyMode") private var privacyMode = false
+    @Environment(\.scenePhase) private var scenePhase
     var body: some View {
         TabView {
             ShelfView()
@@ -18,6 +20,18 @@ struct ContentView: View {
                                     set: { if !$0 { agreedContentNotice = true } })) {
             ContentNoticeView { agreedContentNotice = true }
                 .interactiveDismissDisabled()
+        }
+        // Privacy mode: mask everything in the app switcher / background.
+        .overlay {
+            if privacyMode && scenePhase != .active {
+                ZStack {
+                    Rectangle().fill(.ultraThinMaterial).ignoresSafeArea()
+                    VStack(spacing: 10) {
+                        Image(systemName: "lock.shield").font(.largeTitle)
+                        Text("隐私模式").font(.headline)
+                    }.foregroundColor(.secondary)
+                }
+            }
         }
     }
 }
@@ -95,6 +109,7 @@ struct ShelfView: View {
     @EnvironmentObject var store: LibraryStore
     /// 本地 tab: only comics with local chapters (file / LAN / WebDAV imports).
     var localOnly = false
+    @AppStorage("privacyMode") private var privacyMode = false
     let columns = [GridItem(.adaptive(minimum: 104), spacing: 14)]
     var shown: [Comic] {
         localOnly
@@ -138,7 +153,7 @@ struct ShelfView: View {
                             ForEach(authorGroups, id: \.author) { group in
                                 VStack(alignment: .leading, spacing: 10) {
                                     HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                        Text(group.author ?? "未知作者")
+                                        Text(privacyMode ? "隐私模式" : (group.author ?? "未知作者"))
                                             .font(.headline)
                                         Text("\(group.comics.count) 本")
                                             .font(.caption).foregroundColor(.secondary)
@@ -155,6 +170,14 @@ struct ShelfView: View {
                 }
             }
             .navigationTitle(localOnly ? "本地" : "耄耄漫画")
+            .toolbar {
+                ToolbarItemGroup(placement: .navigationBarTrailing) {
+                    Button { privacyMode.toggle() } label: {
+                        Image(systemName: privacyMode ? "eye.slash.fill" : "eye.slash")
+                    }
+                    .accessibilityLabel(privacyMode ? "关闭隐私模式" : "开启隐私模式")
+                }
+            }
             .navigationDestination(for: UUID.self) { id in
                 if let comic = store.comics.first(where: { $0.id == id }) {
                     ComicDetailView(comic: comic)
@@ -172,9 +195,19 @@ extension ShelfView {
                     .aspectRatio(3/4, contentMode: .fit)
                     .background(Color.secondary.opacity(0.12))
                     .cornerRadius(10).clipped()
-                Text(comic.title).font(.subheadline).lineLimit(2)
+                    .blur(radius: privacyMode ? 18 : 0)
+                    .overlay {
+                        if privacyMode {
+                            Image(systemName: "lock.fill")
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                Text(privacyMode ? "••••••" : comic.title)
+                    .font(.subheadline).lineLimit(2)
                     .foregroundColor(.primary)
-                ComicProgressView(comic: comic)
+                if !privacyMode {
+                    ComicProgressView(comic: comic)
+                }
             }
         }
         .contextMenu {
