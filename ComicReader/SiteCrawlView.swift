@@ -3,7 +3,8 @@ import SwiftUI
 struct SiteCrawlView: View {
     @EnvironmentObject var store: LibraryStore
     @State private var urlText = ""
-    @State private var paused = false
+    @State private var showSettings = false
+    @AppStorage("crawlAutoResumeAfterNetwork") private var autoResume = true
     var body: some View {
         NavigationStack {
             List {
@@ -11,26 +12,52 @@ struct SiteCrawlView: View {
                     TextField("漫画站首页网址，如 example.com", text: $urlText)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                         .keyboardType(.URL)
+                    if !store.isCrawling, let pending = store.pendingCrawl {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Label("有未完成的抓取", systemImage: "clock.arrow.circlepath")
+                                .font(.subheadline).bold()
+                            Text("\(pending.displayName)\(pending.siteName == nil ? "" : "（\(pending.hostName)）")：已抓 \(pending.visited.count) 页，发现 \(pending.catalog.count) 本漫画，队列还剩 \(pending.queue.count) 页")
+                                .font(.footnote).foregroundColor(.secondary)
+                            HStack {
+                                Button("继续抓取") { Task { await store.resumePendingCrawl() } }
+                                    .buttonStyle(.borderedProminent)
+                                Spacer()
+                                Button("放弃", role: .destructive) { store.abandonPendingCrawl() }
+                            }
+                        }
+                    }
                     if store.isCrawling {
                         ProgressView(value: store.crawlProgress)
+                        if store.crawlWaitingNetwork {
+                            Label(autoResume ? "网络中断，已保存进度，恢复网络后自动继续"
+                                             : "网络中断，已保存进度，恢复网络后点「继续」接着抓",
+                                  systemImage: "wifi.slash")
+                                .font(.footnote).foregroundColor(.orange)
+                        } else if store.crawlManuallyPaused {
+                            Label("已暂停，进度已保存，杀掉 App 回来也能继续", systemImage: "pause.circle")
+                                .font(.footnote).foregroundColor(.secondary)
+                        }
                         HStack {
-                            Button(paused ? "继续" : "暂停") {
-                                paused.toggle()
-                                if paused { store.pauseCrawl() } else { store.resumeCrawl() }
+                            if store.crawlManuallyPaused {
+                                Button("继续") { store.resumeCrawl() }
+                            } else {
+                                Button("暂停") { store.pauseCrawl() }
+                                if store.crawlWaitingNetwork {
+                                    Button(autoResume ? "立即重试" : "继续") { store.resumeCrawl() }
+                                }
                             }
                             Spacer()
-                            Button("停止", role: .destructive) { store.cancelCrawl(); paused = false }
+                            Button("停止", role: .destructive) { store.cancelCrawl() }
                         }
                     } else {
                         Button("开始抓全站目录") {
-                            paused = false
                             Task { await store.crawlSite(urlText) }
                         }.disabled(urlText.trimmingCharacters(in: .whitespaces).isEmpty)
                     }
                     if !store.crawlStatus.isEmpty {
                         Text(store.crawlStatus).font(.footnote).foregroundColor(.secondary)
                     }
-                    Text("会顺着分类、书库、分页和每本漫画的详情页抓全站目录，大站可能要几分钟，可以暂停，抓到的目录会实时保存。有反爬或需要登录的站会抓不到，那种站请用「导入」逐话抓。")
+                    Text("会顺着分类、书库、分页和每本漫画的详情页抓全站目录，大站可能要几分钟，可以暂停，进度会保存，杀掉 App 或断网后回来都能接着抓，断网恢复后还会自动继续。有反爬或需要登录的站会抓不到，那种站请用「导入」逐话抓。")
                         .font(.footnote).foregroundColor(.secondary)
                 }
                 Section("已抓取的站点") {
@@ -43,7 +70,9 @@ struct SiteCrawlView: View {
                         } label: {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(site.name)
-                                Text("\(site.comics.count) 本漫画 · 访问 \(site.pagesVisited) 页")
+                                Text(site.name == site.hostName
+                                     ? "\(site.comics.count) 本漫画 · 访问 \(site.pagesVisited) 页"
+                                     : "\(site.hostName) · \(site.comics.count) 本漫画 · 访问 \(site.pagesVisited) 页")
                                     .font(.caption).foregroundColor(.secondary)
                             }
                         }
@@ -51,7 +80,73 @@ struct SiteCrawlView: View {
                     .onDelete { idx in for i in idx { store.deleteSite(store.sites[i]) } }
                 }
             }
-            .navigationTitle("整站抓取")
+            .navigationTitle("抓取")
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button { showSettings = true } label: {
+                        Image(systemName: "gearshape")
+                    }
+                    .accessibilityLabel("抓取设置")
+                }
+            }
+            .sheet(isPresented: $showSettings) { CrawlSettingsView() }
+        }
+    }
+}
+
+// MARK: - Crawl settings (gear button on the 抓取 tab)
+struct CrawlSettingsView: View {
+    @EnvironmentObject var store: LibraryStore
+    @Environment(\.dismiss) private var dismiss
+    @AppStorage("crawlMaxPages") private var maxPages = 2000
+    @AppStorage("crawlAutoResumeAfterNetwork") private var autoResume = true
+    @State private var confirmClear = false
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Picker("单次抓取页数上限", selection: $maxPages) {
+                        Text("500 页").tag(500)
+                        Text("1000 页").tag(1000)
+                        Text("2000 页").tag(2000)
+                        Text("5000 页").tag(5000)
+                    }
+                    Toggle("断网恢复后自动继续", isOn: $autoResume)
+                } header: {
+                    Text("抓取选项")
+                } footer: {
+                    Text("页数上限对新抓取和续抓都生效，大站调大些才抓得全。自动继续关掉后，断网暂停的抓取要等你点「继续」才会接着抓；手动暂停从来不会自动恢复。")
+                }
+                Section("未完成抓取存档") {
+                    if let pending = store.pendingCrawl {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(pending.displayName)
+                            Text("\(pending.hostName) · 已抓 \(pending.visited.count) 页 · 发现 \(pending.catalog.count) 本 · 队列还剩 \(pending.queue.count) 页")
+                                .font(.caption).foregroundColor(.secondary)
+                        }
+                        Button("清除未完成抓取存档", role: .destructive) { confirmClear = true }
+                            .disabled(store.isCrawling)
+                        if store.isCrawling {
+                            Text("抓取进行中，先停止再清除存档。")
+                                .font(.footnote).foregroundColor(.secondary)
+                        }
+                    } else {
+                        Text("没有未完成的抓取存档").foregroundColor(.secondary)
+                    }
+                }
+            }
+            .navigationTitle("设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .confirmationDialog("清除未完成抓取存档？已抓到的站点目录不受影响。",
+                                isPresented: $confirmClear, titleVisibility: .visible) {
+                Button("清除存档", role: .destructive) { store.abandonPendingCrawl() }
+                Button("取消", role: .cancel) {}
+            }
         }
     }
 }
@@ -66,7 +161,14 @@ struct CatalogView: View {
         return query.isEmpty ? all : all.filter { $0.title.localizedCaseInsensitiveContains(query) }
     }
     var body: some View {
-        List(filtered) { comic in
+        List {
+            if let site, site.name != site.hostName {
+                Section {
+                    Label(site.hostName, systemImage: "globe")
+                        .font(.footnote).foregroundColor(.secondary)
+                }
+            }
+            ForEach(filtered) { comic in
             NavigationLink {
                 CatalogComicView(comic: comic)
             } label: {
@@ -80,6 +182,7 @@ struct CatalogView: View {
                             .font(.caption).foregroundColor(.secondary)
                     }
                 }
+            }
             }
         }
         .searchable(text: $query, prompt: "搜索漫画")
