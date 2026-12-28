@@ -14,6 +14,7 @@ struct Comic: Identifiable, Codable, Hashable {
     var coverURL: String? = nil
     var coverLocalFile: String? = nil   // relative path under Documents/local/<comicID>/
     var sourceURL: String? = nil
+    var author: String? = nil   // optional so old library.json still decodes
     var chapters: [Chapter] = []
     var addedAt: Date = Date()
     var lastChapterID: UUID? = nil
@@ -64,6 +65,7 @@ struct CatalogComic: Identifiable, Codable, Hashable {
     var title: String
     var url: String
     var coverURL: String? = nil
+    var author: String? = nil   // optional so old catalogs/checkpoints still decode
     var chapters: [Chapter] = []
 }
 
