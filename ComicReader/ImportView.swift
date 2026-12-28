@@ -1,5 +1,7 @@
 import SwiftUI
 import PhotosUI
+import UniformTypeIdentifiers
+import Network
 
 struct ImportView: View {
     @EnvironmentObject var store: LibraryStore
@@ -9,6 +11,15 @@ struct ImportView: View {
     @State private var localTitle = ""
     @State private var pickerItems: [PhotosPickerItem] = []
     @State private var cacheMB: Double = 0
+    @State private var showFileImporter = false
+    @StateObject private var lan = LANServer()
+    @State private var directLink = ""
+    @AppStorage("davServer") private var davServer = ""
+    @AppStorage("davUser") private var davUser = ""
+    @State private var davPassword = ""
+    @State private var davStack: [URL] = []
+    @State private var davEntries: [DavEntry] = []
+    @State private var davBusy = false
 
     var body: some View {
         NavigationStack {
@@ -27,12 +38,19 @@ struct ImportView: View {
                             busy = false
                         }
                     }.disabled(busy || linkText.trimmingCharacters(in: .whitespaces).isEmpty)
-                    if !status.isEmpty { Text(status).font(.footnote).foregroundColor(.secondary) }
                 }
-                Section("本地图片") {
-                    TextField("漫画名（可留空）", text: $localTitle)
+                Section("本地文件导入") {
+                    Button {
+                        showFileImporter = true
+                    } label: {
+                        Label("从「文件」导入 zip/cbz、PDF、图片或文件夹",
+                              systemImage: "folder.badge.plus")
+                    }
+                    Text("压缩包/文件夹里的子文件夹各成一话，图片按文件名顺序排；可多选。")
+                        .font(.footnote).foregroundColor(.secondary)
+                    TextField("漫画名（选图片时用，可留空）", text: $localTitle)
                     PhotosPicker(selection: $pickerItems, matching: .images) {
-                        Label("多选图片拼成一本漫画", systemImage: "photo.on.rectangle.angled")
+                        Label("多选相册图片拼成一本漫画", systemImage: "photo.on.rectangle.angled")
                     }
                     .onChange(of: pickerItems) { items in
                         guard !items.isEmpty else { return }
@@ -49,6 +67,65 @@ struct ImportView: View {
                         }
                     }
                 }
+                Section("局域网传书") {
+                    if lan.running {
+                        Text("电脑浏览器打开：\(lan.address)")
+                            .font(.callout).textSelection(.enabled)
+                        Text("选 zip/cbz、PDF 或图片上传，手机会自动导入书架。传完记得关闭。")
+                            .font(.footnote).foregroundColor(.secondary)
+                        Button("关闭传书服务", role: .destructive) { lan.stop() }
+                    } else {
+                        Button {
+                            lan.start()
+                        } label: {
+                            Label("开启局域网传书（端口 8080）", systemImage: "wifi")
+                        }
+                    }
+                    Text(lan.status).font(.footnote).foregroundColor(.secondary)
+                }
+                Section("网盘导入（WebDAV）") {
+                    TextField("服务器地址，如 https://dav.example.com/dav", text: $davServer)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+                    TextField("账号", text: $davUser)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    SecureField("密码", text: $davPassword)
+                    HStack {
+                        Button(davBusy ? "连接中…" : "连接并列目录") { davConnect() }
+                            .disabled(davBusy || davServer.trimmingCharacters(in: .whitespaces).isEmpty)
+                        if davStack.count > 1 {
+                            Spacer()
+                            Button("返回上级") { davBack() }.disabled(davBusy)
+                        }
+                    }
+                    ForEach(davEntries) { entry in
+                        Button {
+                            if entry.isDir { davEnter(entry.url) } else { davDownload(entry) }
+                        } label: {
+                            HStack {
+                                Image(systemName: entry.isDir ? "folder" : "doc.zipper")
+                                Text(entry.name).lineLimit(1).foregroundColor(.primary)
+                                Spacer()
+                                if !entry.isDir, entry.size > 0 {
+                                    Text(String(format: "%.1f MB", Double(entry.size) / 1_048_576))
+                                        .font(.caption).foregroundColor(.secondary)
+                                }
+                                if entry.isDir {
+                                    Image(systemName: "chevron.right").font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                        }.disabled(davBusy)
+                    }
+                }
+                Section("直链下载导入") {
+                    TextField("粘贴 zip/cbz、PDF 或图片的直链", text: $directLink)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+                    Button(busy ? "下载中…" : "下载并加入书架") { downloadDirect() }
+                        .disabled(busy || directLink.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+                if !status.isEmpty {
+                    Section { Text(status).font(.footnote).foregroundColor(.secondary) }
+                }
                 Section("缓存") {
                     HStack {
                         Text("已缓存页面图片")
@@ -63,7 +140,415 @@ struct ImportView: View {
                 }
             }
             .navigationTitle("导入")
-            .onAppear { cacheMB = ImageLoader.cacheSizeMB() }
+            .onAppear {
+                cacheMB = ImageLoader.cacheSizeMB()
+                lan.onImport = { name, data in
+                    Task {
+                        do {
+                            let title = try await store.importData(name: name, data: data)
+                            lan.note("已收到并导入《\(title)》")
+                        } catch {
+                            lan.note("导入 \(name) 失败：\(error.localizedDescription)")
+                        }
+                    }
+                }
+            }
+            .fileImporter(isPresented: $showFileImporter,
+                          allowedContentTypes: [.zip, .pdf, .image, .folder,
+                                                UTType(filenameExtension: "cbz") ?? .data],
+                          allowsMultipleSelection: true) { result in
+                switch result {
+                case .success(let urls):
+                    busy = true; status = "导入中…"
+                    Task {
+                        do { status = try await store.importFileURLs(urls) }
+                        catch { status = "导入失败：\(error.localizedDescription)" }
+                        busy = false
+                    }
+                case .failure(let error):
+                    status = "选择文件失败：\(error.localizedDescription)"
+                }
+            }
         }
+    }
+
+    // MARK: WebDAV actions
+    private func davBaseURL() -> URL? {
+        var raw = davServer.trimmingCharacters(in: .whitespaces)
+        if !raw.contains("://") { raw = "https://" + raw }
+        if !raw.hasSuffix("/") { raw += "/" }
+        return URL(string: raw)
+    }
+    private func davConnect() {
+        guard let base = davBaseURL() else { status = "服务器地址格式不对"; return }
+        davStack = [base]
+        davLoad(base)
+    }
+    private func davEnter(_ url: URL) {
+        davStack.append(url)
+        davLoad(url)
+    }
+    private func davBack() {
+        guard davStack.count > 1 else { return }
+        davStack.removeLast()
+        if let top = davStack.last { davLoad(top) }
+    }
+    private func davLoad(_ url: URL) {
+        davBusy = true; status = ""
+        Task {
+            do {
+                davEntries = try await WebDAV.list(url, user: davUser, password: davPassword)
+                if davEntries.isEmpty { status = "这个目录是空的（或没有可导入的文件）" }
+            } catch {
+                status = "WebDAV 连接失败：\(error.localizedDescription)"
+                davEntries = []
+            }
+            davBusy = false
+        }
+    }
+    private func davDownload(_ entry: DavEntry) {
+        davBusy = true; status = "下载 \(entry.name) 中…"
+        Task {
+            do {
+                let data = try await WebDAV.download(entry.url, user: davUser, password: davPassword)
+                let title = try await store.importData(name: entry.name, data: data)
+                status = "已导入《\(title)》，去书架看吧"
+            } catch {
+                status = "下载导入失败：\(error.localizedDescription)"
+            }
+            davBusy = false
+        }
+    }
+    private func downloadDirect() {
+        let raw = directLink.trimmingCharacters(in: .whitespaces)
+        guard let url = URL(string: raw), url.scheme != nil else {
+            status = "直链格式不对"; return
+        }
+        busy = true; status = "下载中…"
+        Task {
+            do {
+                var req = URLRequest(url: url)
+                req.setValue(Fetcher.userAgent, forHTTPHeaderField: "User-Agent")
+                let (data, resp) = try await URLSession.shared.data(for: req)
+                if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+                    throw NSError(domain: "ComicReader", code: http.statusCode,
+                                  userInfo: [NSLocalizedDescriptionKey: "服务器返回 \(http.statusCode)"])
+                }
+                let name = resp.suggestedFilename ?? url.lastPathComponent
+                let title = try await store.importData(name: name, data: data)
+                status = "已导入《\(title)》，去书架看吧"
+                directLink = ""
+            } catch {
+                status = "直链导入失败：\(error.localizedDescription)"
+            }
+            busy = false
+        }
+    }
+}
+
+// MARK: - WebDAV client
+
+struct DavEntry: Identifiable {
+    var id: String { url.absoluteString }
+    let name: String
+    let url: URL
+    let isDir: Bool
+    let size: Int
+}
+
+enum WebDAV {
+    private static func request(_ url: URL, method: String, user: String, password: String) -> URLRequest {
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.timeoutInterval = 60
+        if !user.isEmpty {
+            let token = Data("\(user):\(password)".utf8).base64EncodedString()
+            req.setValue("Basic \(token)", forHTTPHeaderField: "Authorization")
+        }
+        return req
+    }
+    private static func check(_ resp: URLResponse) throws {
+        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+            let hint = http.statusCode == 401 ? "（账号或密码不对）" : ""
+            throw NSError(domain: "ComicReader", code: http.statusCode,
+                          userInfo: [NSLocalizedDescriptionKey: "服务器返回 \(http.statusCode)\(hint)"])
+        }
+    }
+    static func list(_ url: URL, user: String, password: String) async throws -> [DavEntry] {
+        var req = request(url, method: "PROPFIND", user: user, password: password)
+        req.setValue("1", forHTTPHeaderField: "Depth")
+        req.setValue("application/xml; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        req.httpBody = Data("""
+        <?xml version="1.0" encoding="utf-8"?>
+        <propfind xmlns="DAV:"><prop><displayname/><resourcetype/><getcontentlength/></prop></propfind>
+        """.utf8)
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        try check(resp)
+        let parser = DavParser()
+        let xml = XMLParser(data: data)
+        xml.shouldProcessNamespaces = true
+        xml.delegate = parser
+        xml.parse()
+        let selfPath = url.path.hasSuffix("/") ? String(url.path.dropLast()) : url.path
+        var entries: [DavEntry] = []
+        for raw in parser.items {
+            guard let entryURL = URL(string: raw.href, relativeTo: url)?.absoluteURL else { continue }
+            var path = entryURL.path
+            if path.hasSuffix("/") { path = String(path.dropLast()) }
+            if path == selfPath { continue }   // the directory itself
+            let name = raw.display.isEmpty
+                ? entryURL.lastPathComponent.removingPercentEncoding ?? entryURL.lastPathComponent
+                : raw.display
+            if !raw.isDir && !LocalImporter.isSupportedFile(name) { continue }
+            entries.append(DavEntry(name: name, url: entryURL, isDir: raw.isDir, size: raw.size))
+        }
+        return entries.sorted {
+            if $0.isDir != $1.isDir { return $0.isDir }
+            return LocalImporter.naturalLess($0.name, $1.name)
+        }
+    }
+    static func download(_ url: URL, user: String, password: String) async throws -> Data {
+        let (data, resp) = try await URLSession.shared.data(
+            for: request(url, method: "GET", user: user, password: password))
+        try check(resp)
+        return data
+    }
+}
+
+final class DavParser: NSObject, XMLParserDelegate {
+    struct Raw { var href = ""; var display = ""; var isDir = false; var size = 0 }
+    var items: [Raw] = []
+    private var current: Raw? = nil
+    private var text = ""
+    func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?,
+                qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
+        text = ""
+        if elementName == "response" { current = Raw() }
+        if elementName == "collection" { current?.isDir = true }
+    }
+    func parser(_ parser: XMLParser, foundCharacters string: String) { text += string }
+    func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?,
+                qualifiedName qName: String?) {
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch elementName {
+        case "href": current?.href = value
+        case "displayname": current?.display = value
+        case "getcontentlength": current?.size = Int(value) ?? 0
+        case "response":
+            if let current, !current.href.isEmpty { items.append(current) }
+            current = nil
+        default: break
+        }
+        text = ""
+    }
+}
+
+// MARK: - LAN upload server (plain HTTP on :8080, multipart/form-data)
+
+final class LANServer: ObservableObject {
+    @Published var running = false
+    @Published var address = ""
+    @Published var status = "未开启"
+    var onImport: ((String, Data) -> Void)? = nil
+    private var listener: NWListener? = nil
+    private let queue = DispatchQueue(label: "maomao.lan", qos: .userInitiated)
+
+    func note(_ msg: String) {
+        DispatchQueue.main.async { self.status = msg }
+    }
+    func start() {
+        guard listener == nil else { return }
+        do {
+            let l = try NWListener(using: .tcp, on: 8080)
+            listener = l
+            l.newConnectionHandler = { [weak self] conn in self?.handle(conn) }
+            l.stateUpdateHandler = { [weak self] state in
+                guard let self else { return }
+                DispatchQueue.main.async {
+                    switch state {
+                    case .ready:
+                        self.running = true
+                        let ip = Self.localIP() ?? "手机IP"
+                        self.address = "http://\(ip):8080"
+                        self.status = "传书服务已开启，等待电脑上传…"
+                    case .failed(let error):
+                        self.running = false
+                        self.status = "开启失败：\(error.localizedDescription)（端口可能被占用）"
+                        self.listener = nil
+                    case .cancelled:
+                        self.running = false
+                    default:
+                        break
+                    }
+                }
+            }
+            l.start(queue: queue)
+        } catch {
+            status = "开启失败：\(error.localizedDescription)"
+        }
+    }
+    func stop() {
+        listener?.cancel()
+        listener = nil
+        running = false
+        status = "已关闭"
+    }
+
+    private func handle(_ conn: NWConnection) {
+        conn.start(queue: queue)
+        receive(conn, buffer: Data())
+    }
+    private func receive(_ conn: NWConnection, buffer: Data) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 1 << 20) { [weak self] data, _, isComplete, error in
+            guard let self else { conn.cancel(); return }
+            var buf = buffer
+            if let data { buf.append(data) }
+            if let req = Self.parseRequest(buf) {
+                self.respond(conn, req: req)
+            } else if isComplete || error != nil {
+                conn.cancel()
+            } else {
+                self.receive(conn, buffer: buf)
+            }
+        }
+    }
+
+    private struct Request {
+        let method: String
+        let path: String
+        let headers: [String: String]
+        let body: Data
+    }
+    /// Returns nil until headers + full Content-Length body have arrived.
+    private static func parseRequest(_ buf: Data) -> Request? {
+        let sep = Data("\r\n\r\n".utf8)
+        guard let headRange = buf.range(of: sep) else { return nil }
+        let head = String(decoding: buf.subdata(in: buf.startIndex..<headRange.lowerBound), as: UTF8.self)
+        let lines = head.components(separatedBy: "\r\n")
+        guard let first = lines.first else { return nil }
+        let parts = first.split(separator: " ").map(String.init)
+        guard parts.count >= 2 else { return nil }
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            headers[key] = value
+        }
+        let length = Int(headers["content-length"] ?? "0") ?? 0
+        let bodyStart = headRange.upperBound
+        guard buf.count - bodyStart >= length else { return nil }
+        let body = length > 0 ? buf.subdata(in: bodyStart..<(bodyStart + length)) : Data()
+        return Request(method: parts[0], path: parts[1], headers: headers, body: body)
+    }
+
+    private func respond(_ conn: NWConnection, req: Request) {
+        var html: String
+        if req.method == "GET" {
+            html = Self.uploadPage
+        } else if req.method == "POST" {
+            let files = Self.parseMultipart(body: req.body, contentType: req.headers["content-type"] ?? "")
+            if files.isEmpty {
+                html = Self.page(title: "没收到文件", body: "<p>没有解析到上传文件，请重试。</p>")
+            } else {
+                let names = files.map { $0.name }.joined(separator: "、")
+                DispatchQueue.main.async {
+                    self.status = "收到 \(files.count) 个文件，导入中…"
+                    for f in files { self.onImport?(f.name, f.data) }
+                }
+                html = Self.page(title: "上传成功",
+                                 body: "<p>已收到：\(names)</p><p>手机正在导入书架，可以继续传下一本。</p>")
+            }
+        } else {
+            html = Self.page(title: "不支持", body: "<p>不支持这个请求。</p>")
+        }
+        let body = Data(html.utf8)
+        var head = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
+        head += "Content-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+        var out = Data(head.utf8)
+        out.append(body)
+        conn.send(content: out, completion: .contentProcessed { _ in conn.cancel() })
+    }
+
+    /// Split multipart/form-data into (filename, bytes) parts.
+    static func parseMultipart(body: Data, contentType: String) -> [(name: String, data: Data)] {
+        guard let marker = contentType.range(of: "boundary=") else { return [] }
+        var boundary = String(contentType[marker.upperBound...])
+            .trimmingCharacters(in: .whitespaces)
+        if boundary.hasPrefix("\"") && boundary.hasSuffix("\"") && boundary.count >= 2 {
+            boundary = String(boundary.dropFirst().dropLast())
+        }
+        if let semi = boundary.firstIndex(of: ";") { boundary = String(boundary[..<semi]) }
+        let delim = Data("--\(boundary)".utf8)
+        var cuts: [Range<Data.Index>] = []
+        var searchFrom = body.startIndex
+        while let r = body.range(of: delim, in: searchFrom..<body.endIndex) {
+            cuts.append(r)
+            searchFrom = r.upperBound
+        }
+        guard cuts.count >= 2 else { return [] }
+        var files: [(name: String, data: Data)] = []
+        for idx in 0..<(cuts.count - 1) {
+            var part = body.subdata(in: cuts[idx].upperBound..<cuts[idx + 1].lowerBound)
+            if part.starts(with: [0x2D, 0x2D]) { continue }        // closing "--"
+            if part.starts(with: [0x0D, 0x0A]) { part = part.dropFirst(2) }
+            if part.suffix(2) == Data([0x0D, 0x0A]) { part = part.dropLast(2) }
+            let sep = Data("\r\n\r\n".utf8)
+            guard let headRange = part.range(of: sep) else { continue }
+            let head = String(decoding: part.subdata(in: part.startIndex..<headRange.lowerBound),
+                              as: UTF8.self)
+            guard let name = filename(in: head), !name.isEmpty else { continue }
+            let data = part.subdata(in: headRange.upperBound..<part.endIndex)
+            files.append((name, data))
+        }
+        return files
+    }
+    private static func filename(in head: String) -> String? {
+        guard let start = head.range(of: "filename=\"") else { return nil }
+        let rest = head[start.upperBound...]
+        guard let end = rest.firstIndex(of: "\"") else { return nil }
+        let raw = String(rest[..<end])
+        // Browsers may send a full Windows path; keep just the file name.
+        return raw.split(separator: "\\").last.map(String.init) ?? raw
+    }
+
+    private static func page(title: String, body: String) -> String {
+        """
+        <!DOCTYPE html><html lang="zh"><head><meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>\(title) · 耄耄漫画传书</title>
+        <style>body{font-family:-apple-system,sans-serif;margin:40px auto;max-width:520px;padding:0 20px;color:#222}
+        h1{font-size:22px}button{background:#0a84ff;color:#fff;border:0;border-radius:10px;
+        padding:12px 22px;font-size:16px;margin-top:16px}input{margin-top:12px}</style></head>
+        <body><h1>\(title)</h1>\(body)<p><a href="/">继续传书</a></p></body></html>
+        """
+    }
+    private static var uploadPage: String {
+        page(title: "耄耄漫画 · 局域网传书", body: """
+        <p>选择 zip/cbz、PDF 或图片文件（可多选），点上传就会进手机书架。</p>
+        <form method="post" action="/upload" enctype="multipart/form-data">
+        <input type="file" name="file" multiple accept=".zip,.cbz,.pdf,image/*"><br>
+        <button type="submit">上传到手机</button></form>
+        """)
+    }
+
+    static func localIP() -> String? {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>? = nil
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
+        defer { freeifaddrs(ifaddr) }
+        var result: String? = nil
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let cur = ptr {
+            let iface = cur.pointee
+            if iface.ifa_addr.pointee.sa_family == UInt8(AF_INET),
+               String(cString: iface.ifa_name) == "en0" {
+                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                getnameinfo(iface.ifa_addr, socklen_t(iface.ifa_addr.pointee.sa_len),
+                            &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST)
+                result = String(cString: host)
+            }
+            ptr = iface.ifa_next
+        }
+        return result
     }
 }
