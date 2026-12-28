@@ -110,6 +110,26 @@ final class LibraryStore: ObservableObject {
     // MARK: shelf
     func addToShelf(_ catalog: CatalogComic) {
         if let i = comics.firstIndex(where: { $0.sourceURL == catalog.url }) {
+            // Chapter ids are regenerated on re-crawl; carry progress over by URL.
+            let oldByURL = Dictionary(comics[i].chapters.map { ($0.url, $0.id.uuidString) },
+                                      uniquingKeysWith: { a, _ in a })
+            func remap(_ dict: [String: Int]?) -> [String: Int]? {
+                guard let dict else { return nil }
+                var out: [String: Int] = [:]
+                for ch in catalog.chapters {
+                    if let oldKey = oldByURL[ch.url], let v = dict[oldKey] {
+                        out[ch.id.uuidString] = v
+                    }
+                }
+                return out.isEmpty ? nil : out
+            }
+            comics[i].chapterPageCounts = remap(comics[i].chapterPageCounts)
+            comics[i].chapterReadPages = remap(comics[i].chapterReadPages)
+            if let lastID = comics[i].lastChapterID,
+               let old = comics[i].chapters.first(where: { $0.id == lastID }),
+               let new = catalog.chapters.first(where: { $0.url == old.url }) {
+                comics[i].lastChapterID = new.id
+            }
             comics[i].chapters = catalog.chapters
             comics[i].title = catalog.title
             comics[i].coverURL = catalog.coverURL ?? comics[i].coverURL
@@ -126,10 +146,37 @@ final class LibraryStore: ObservableObject {
         save()
     }
     func deleteSite(_ site: SiteCatalog) { sites.removeAll { $0.id == site.id }; save() }
-    func recordProgress(comicID: UUID, chapterID: UUID, page: Int) {
+    /// Record where the reader is, how far this chapter has been read
+    /// (furthest page, only grows), and the chapter's total page count
+    /// once known. `page` is 0-based.
+    func recordProgress(comicID: UUID, chapterID: UUID, page: Int, totalPages: Int? = nil) {
         guard let i = comics.firstIndex(where: { $0.id == comicID }) else { return }
+        let key = chapterID.uuidString
+        var changed = comics[i].lastChapterID != chapterID || comics[i].lastPage != page
         comics[i].lastChapterID = chapterID
         comics[i].lastPage = page
+        if let totalPages, totalPages > 0, comics[i].chapterPageCounts?[key] != totalPages {
+            if comics[i].chapterPageCounts == nil { comics[i].chapterPageCounts = [:] }
+            comics[i].chapterPageCounts?[key] = totalPages
+            changed = true
+        }
+        var furthest = page + 1
+        if let total = comics[i].chapterPageCounts?[key] { furthest = min(furthest, total) }
+        if furthest > (comics[i].chapterReadPages?[key] ?? 0) {
+            if comics[i].chapterReadPages == nil { comics[i].chapterReadPages = [:] }
+            comics[i].chapterReadPages?[key] = furthest
+            changed = true
+        }
+        if changed { save() }
+    }
+    /// Remember a chapter's total page count as soon as it loads, even
+    /// before any page is read, so shelf progress can show real totals.
+    func recordChapterPageCount(comicID: UUID, chapterID: UUID, totalPages: Int) {
+        guard totalPages > 0,
+              let i = comics.firstIndex(where: { $0.id == comicID }),
+              comics[i].chapterPageCounts?[chapterID.uuidString] != totalPages else { return }
+        if comics[i].chapterPageCounts == nil { comics[i].chapterPageCounts = [:] }
+        comics[i].chapterPageCounts?[chapterID.uuidString] = totalPages
         save()
     }
 
@@ -143,7 +190,8 @@ final class LibraryStore: ObservableObject {
         let chapter = Chapter(title: title, url: url.absoluteString,
                               number: Parser.chapterNumber(title, url: url.absoluteString))
         addComic(Comic(title: title, coverURL: Parser.metaImage(html, base: url) ?? images.first,
-                       sourceURL: url.absoluteString, chapters: [chapter]))
+                       sourceURL: url.absoluteString, chapters: [chapter],
+                       chapterPageCounts: [chapter.id.uuidString: images.count]))
         return images.count
     }
 
@@ -175,7 +223,7 @@ final class LibraryStore: ObservableObject {
         for c in comics.reversed() { comicsInsert(c) }
         save()
         let pages = comics.reduce(0) { $0 + $1.chapters.reduce(0) { $0 + $1.localImages.count } }
-        return "导入了 \(comics.count) 本漫画，共 \(pages) 页，已加入书架"
+        return "导入了 \(comics.count) 本漫画，共 \(pages) 页，已加入书架，去书架看吧"
     }
 
     /// Import one downloaded / uploaded file's bytes. Returns the comic title.
