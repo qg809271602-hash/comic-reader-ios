@@ -18,7 +18,7 @@ final class LibraryStore: ObservableObject {
     /// True while the running crawl is paused by the user (never auto-resumes).
     @Published var crawlManuallyPaused = false
 
-    // Crawl settings (edited in the 设置 sheet on the 抓取 tab).
+    // Web-import settings (edited in the 设置 sheet on the 网页导入 tab).
     static let crawlMaxPagesKey = "crawlMaxPages"
     static let crawlAutoResumeKey = "crawlAutoResumeAfterNetwork"
     var crawlMaxPagesSetting: Int {
@@ -56,7 +56,7 @@ final class LibraryStore: ObservableObject {
         load()
         pendingCrawl = loadCheckpoint()
         if let cp = pendingCrawl {
-            crawlStatus = "有未完成的抓取：\(cp.displayName)，已抓 \(cp.visited.count) 页，发现 \(cp.catalog.count) 本，可继续或放弃"
+            crawlStatus = "有未完成的网页导入：\(cp.displayName)，已处理 \(cp.visited.count) 页，整理出 \(cp.catalog.count) 本目录，可继续或放弃"
         }
         startNetworkMonitor()
     }
@@ -93,7 +93,7 @@ final class LibraryStore: ObservableObject {
     func abandonPendingCrawl() {
         guard !isCrawling else { return }
         clearCheckpoint()
-        crawlStatus = "已放弃未完成的抓取"
+        crawlStatus = "已放弃未完成的网页导入"
     }
 
     func load() {
@@ -185,7 +185,7 @@ final class LibraryStore: ObservableObject {
         guard let url = Fetcher.normalize(raw) else { throw err("网址格式不对") }
         let html = try await Fetcher.fetchHTML(url)
         let images = Parser.chapterImages(html, base: url)
-        guard !images.isEmpty else { throw err("这一页没抓到漫画图片，可能需要登录或有反爬") }
+        guard !images.isEmpty else { throw err("这一页没有找到可导入的图片，网页可能需要登录或限制访问") }
         let title = Parser.pageTitle(html)
         let chapter = Chapter(title: title, url: url.absoluteString,
                               number: Parser.chapterNumber(title, url: url.absoluteString))
@@ -313,7 +313,7 @@ final class LibraryStore: ObservableObject {
 
     private func runCrawl(_ initial: CrawlCheckpoint) async {
         guard let start = URL(string: initial.startURL), let host = start.host else {
-            crawlStatus = "保存的抓取网址无效，已清除"; clearCheckpoint(); return
+            crawlStatus = "保存的导入网址无效，已清除"; clearCheckpoint(); return
         }
         isCrawling = true
         crawlCancelled = false
@@ -394,7 +394,7 @@ final class LibraryStore: ObservableObject {
             if visited.contains(key) { continue }
             visited.insert(key)
             inFlight = key
-            crawlStatus = "抓取中 \(visited.count) 页 · 已发现 \(catalog.count) 本漫画 · 队列 \(queue.count)"
+            crawlStatus = "导入中 \(visited.count) 页 · 已整理 \(catalog.count) 本目录 · 队列 \(queue.count)"
             crawlProgress = Double(visited.count) / Double(max(visited.count + queue.count, 1))
 
             let html: String
@@ -416,8 +416,8 @@ final class LibraryStore: ObservableObject {
                         snapshot(requeueFailed: true, force: true)
                         persistSite(start: start, catalog: catalog, visited: visited.count, siteName: siteName)
                         crawlStatus = crawlAutoResumeSetting
-                            ? "网络中断，已保存进度（已抓 \(visited.count) 页，发现 \(catalog.count) 本），恢复网络后自动继续"
-                            : "网络中断，已保存进度（已抓 \(visited.count) 页，发现 \(catalog.count) 本），恢复网络后点「继续」接着抓"
+                            ? "网络中断，已保存进度（已处理 \(visited.count) 页，整理出 \(catalog.count) 本目录），恢复网络后自动继续"
+                            : "网络中断，已保存进度（已处理 \(visited.count) 页，整理出 \(catalog.count) 本目录），恢复网络后点「继续」接着导入"
                         let waitStart = Date()
                         while !crawlCancelled && !crawlManuallyPaused && crawlWaitingNetwork {
                             let waited = Date().timeIntervalSince(waitStart)
@@ -446,7 +446,7 @@ final class LibraryStore: ObservableObject {
                         visited.subtract(failedSinceSuccess)
                         failedSinceSuccess = []
                         consecutiveNetworkFailures = 0
-                        crawlStatus = "网络已恢复，继续抓取…"
+                        crawlStatus = "网络已恢复，继续导入…"
                         snapshot(force: true)
                     }
                 }
@@ -514,14 +514,14 @@ final class LibraryStore: ObservableObject {
         persistSite(start: start, catalog: catalog, visited: visited.count, siteName: siteName)
         if crawlCancelled {
             clearCheckpoint()
-            crawlStatus = "已停止，已抓到的目录已保存"
+            crawlStatus = "已停止，已整理的目录已保存"
         } else {
             clearCheckpoint()
             let total = catalog.values.filter { !$0.chapters.isEmpty }.count
             if catalog.isEmpty {
-                crawlStatus = "没抓到漫画目录。这个站可能有反爬或需要登录，可以改用「导入」逐话抓链接。"
+                crawlStatus = "没有整理出图片目录。网页可能需要登录或限制访问，可以改用「导入」粘贴单个网页链接。"
             } else {
-                crawlStatus = "抓完了：\(catalog.count) 本漫画（\(total) 本有章节目录），共访问 \(visited.count) 页\(failures > 0 ? "，\(failures) 页失败" : "")"
+                crawlStatus = "导入完成：整理出 \(catalog.count) 本目录（\(total) 本有章节），共访问 \(visited.count) 页\(failures > 0 ? "，\(failures) 页失败" : "")"
             }
             crawlProgress = 1
         }
