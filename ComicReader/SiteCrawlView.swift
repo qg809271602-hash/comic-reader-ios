@@ -8,18 +8,18 @@ struct SiteCrawlView: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("抓取整个网站") {
-                    TextField("漫画站首页网址，如 example.com", text: $urlText)
+                Section("网页内容导入") {
+                    TextField("输入网页网址，如 example.com", text: $urlText)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                         .keyboardType(.URL)
                     if !store.isCrawling, let pending = store.pendingCrawl {
                         VStack(alignment: .leading, spacing: 8) {
-                            Label("有未完成的抓取", systemImage: "clock.arrow.circlepath")
+                            Label("有未完成的网页导入", systemImage: "clock.arrow.circlepath")
                                 .font(.subheadline).bold()
-                            Text("\(pending.displayName)\(pending.siteName == nil ? "" : "（\(pending.hostName)）")：已抓 \(pending.visited.count) 页，发现 \(pending.catalog.count) 本漫画，队列还剩 \(pending.queue.count) 页")
+                            Text("\(pending.displayName)\(pending.siteName == nil ? "" : "（\(pending.hostName)）")：已处理 \(pending.visited.count) 页，整理出 \(pending.catalog.count) 本目录，队列还剩 \(pending.queue.count) 页")
                                 .font(.footnote).foregroundColor(.secondary)
                             HStack {
-                                Button("继续抓取") { Task { await store.resumePendingCrawl() } }
+                                Button("继续导入") { Task { await store.resumePendingCrawl() } }
                                     .buttonStyle(.borderedProminent)
                                 Spacer()
                                 Button("放弃", role: .destructive) { store.abandonPendingCrawl() }
@@ -30,7 +30,7 @@ struct SiteCrawlView: View {
                         ProgressView(value: store.crawlProgress)
                         if store.crawlWaitingNetwork {
                             Label(autoResume ? "网络中断，已保存进度，恢复网络后自动继续"
-                                             : "网络中断，已保存进度，恢复网络后点「继续」接着抓",
+                                             : "网络中断，已保存进度，恢复网络后点「继续」接着导入",
                                   systemImage: "wifi.slash")
                                 .font(.footnote).foregroundColor(.orange)
                         } else if store.crawlManuallyPaused {
@@ -50,19 +50,19 @@ struct SiteCrawlView: View {
                             Button("停止", role: .destructive) { store.cancelCrawl() }
                         }
                     } else {
-                        Button("开始抓全站目录") {
+                        Button("开始导入网页目录") {
                             Task { await store.crawlSite(urlText) }
                         }.disabled(urlText.trimmingCharacters(in: .whitespaces).isEmpty)
                     }
                     if !store.crawlStatus.isEmpty {
                         Text(store.crawlStatus).font(.footnote).foregroundColor(.secondary)
                     }
-                    Text("会顺着分类、书库、分页和每本漫画的详情页抓全站目录，大站可能要几分钟，可以暂停，进度会保存，杀掉 App 或断网后回来都能接着抓，断网恢复后还会自动继续。有反爬或需要登录的站会抓不到，那种站请用「导入」逐话抓。")
+                    Text("输入网址后，应用会顺着网页中的链接整理图片目录，页面较多时可能需要几分钟；可以暂停，进度会保存，关闭 App 或断网后回来都能继续，断网恢复后还会自动继续。需要登录或限制访问的网页可能导入不到，可改用「导入」粘贴单个网页链接。请只导入你拥有权利或已获授权的内容。")
                         .font(.footnote).foregroundColor(.secondary)
                 }
-                Section("已抓取的站点") {
+                Section("已导入的网页目录") {
                     if store.sites.isEmpty {
-                        Text("还没有抓过站点").foregroundColor(.secondary)
+                        Text("还没有导入过网页目录").foregroundColor(.secondary)
                     }
                     ForEach(store.sites) { site in
                         NavigationLink {
@@ -80,13 +80,13 @@ struct SiteCrawlView: View {
                     .onDelete { idx in for i in idx { store.deleteSite(store.sites[i]) } }
                 }
             }
-            .navigationTitle("抓取")
+            .navigationTitle("网页导入")
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button { showSettings = true } label: {
                         Image(systemName: "gearshape")
                     }
-                    .accessibilityLabel("抓取设置")
+                    .accessibilityLabel("设置")
                 }
             }
             .sheet(isPresented: $showSettings) { CrawlSettingsView() }
@@ -94,7 +94,7 @@ struct SiteCrawlView: View {
     }
 }
 
-// MARK: - Crawl settings (gear button on the 抓取 tab)
+// MARK: - Settings (gear button on the 网页导入 tab)
 struct CrawlSettingsView: View {
     @EnvironmentObject var store: LibraryStore
     @Environment(\.dismiss) private var dismiss
@@ -105,7 +105,7 @@ struct CrawlSettingsView: View {
         NavigationStack {
             Form {
                 Section {
-                    Picker("单次抓取页数上限", selection: $maxPages) {
+                    Picker("单次导入页数上限", selection: $maxPages) {
                         Text("500 页").tag(500)
                         Text("1000 页").tag(1000)
                         Text("2000 页").tag(2000)
@@ -113,25 +113,39 @@ struct CrawlSettingsView: View {
                     }
                     Toggle("断网恢复后自动继续", isOn: $autoResume)
                 } header: {
-                    Text("抓取选项")
+                    Text("网页导入选项")
                 } footer: {
-                    Text("页数上限对新抓取和续抓都生效，大站调大些才抓得全。自动继续关掉后，断网暂停的抓取要等你点「继续」才会接着抓；手动暂停从来不会自动恢复。")
+                    Text("页数上限对新导入和续传都生效，页面较多的网页可调大些。自动继续关掉后，断网暂停的导入要等你点「继续」才会接着进行；手动暂停从来不会自动恢复。")
                 }
-                Section("未完成抓取存档") {
+                Section("未完成导入存档") {
                     if let pending = store.pendingCrawl {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(pending.displayName)
-                            Text("\(pending.hostName) · 已抓 \(pending.visited.count) 页 · 发现 \(pending.catalog.count) 本 · 队列还剩 \(pending.queue.count) 页")
+                            Text("\(pending.hostName) · 已处理 \(pending.visited.count) 页 · 整理出 \(pending.catalog.count) 本目录 · 队列还剩 \(pending.queue.count) 页")
                                 .font(.caption).foregroundColor(.secondary)
                         }
-                        Button("清除未完成抓取存档", role: .destructive) { confirmClear = true }
+                        Button("清除未完成导入存档", role: .destructive) { confirmClear = true }
                             .disabled(store.isCrawling)
                         if store.isCrawling {
-                            Text("抓取进行中，先停止再清除存档。")
+                            Text("导入进行中，先停止再清除存档。")
                                 .font(.footnote).foregroundColor(.secondary)
                         }
                     } else {
-                        Text("没有未完成的抓取存档").foregroundColor(.secondary)
+                        Text("没有未完成的导入存档").foregroundColor(.secondary)
+                    }
+                }
+                Section("关于") {
+                    NavigationLink("应用定位") {
+                        ComplianceTextView(title: "应用定位", text: AppCompliance.positioning)
+                    }
+                    NavigationLink("用户协议") {
+                        ComplianceTextView(title: "用户协议", text: AppCompliance.userAgreement)
+                    }
+                    NavigationLink("隐私政策") {
+                        ComplianceTextView(title: "隐私政策", text: AppCompliance.privacyPolicy)
+                    }
+                    NavigationLink("版权投诉") {
+                        ComplianceTextView(title: "版权投诉", text: AppCompliance.copyrightComplaint)
                     }
                 }
             }
@@ -142,7 +156,7 @@ struct CrawlSettingsView: View {
                     Button("完成") { dismiss() }
                 }
             }
-            .confirmationDialog("清除未完成抓取存档？已抓到的站点目录不受影响。",
+            .confirmationDialog("清除未完成导入存档？已整理的目录不受影响。",
                                 isPresented: $confirmClear, titleVisibility: .visible) {
                 Button("清除存档", role: .destructive) { store.abandonPendingCrawl() }
                 Button("取消", role: .cancel) {}
@@ -211,7 +225,7 @@ struct CatalogComicView: View {
                     }
                 }
             }
-            Section("章节（点开直接读）") {
+            Section("章节") {
                 ForEach(comic.chapters) { chapter in
                     NavigationLink {
                         ReaderView(comic: Comic(title: comic.title, coverURL: comic.coverURL,
@@ -222,6 +236,23 @@ struct CatalogComicView: View {
             }
         }
         .navigationTitle(comic.title)
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+
+/// Plain-text page for 关于 / 协议 / 隐私 / 版权投诉.
+struct ComplianceTextView: View {
+    let title: String
+    let text: String
+    var body: some View {
+        ScrollView {
+            Text(text)
+                .font(.body)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding()
+        }
+        .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
     }
 }
