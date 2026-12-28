@@ -35,6 +35,8 @@ struct SiteCatalog: Identifiable, Codable, Hashable {
     var comics: [CatalogComic] = []
     var pagesVisited: Int = 0
     var crawledAt: Date = Date()
+    /// Domain shown as a subtitle under the site's own name.
+    var hostName: String { URL(string: baseURL)?.host ?? baseURL }
 }
 
 struct LibraryData: Codable {
