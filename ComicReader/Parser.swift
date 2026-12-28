@@ -11,22 +11,39 @@ enum Fetcher {
     }
 
     static func fetchHTML(_ url: URL) async throws -> String {
+        try await fetchHTMLWithFinalURL(url).html
+    }
+
+    /// Fetch a page and report where redirects actually landed. Relative
+    /// image/chapter URLs must resolve against the final URL, not the
+    /// requested one, or a redirect to another host/path breaks them all.
+    static func fetchHTMLWithFinalURL(_ url: URL, referer: String? = nil)
+        async throws -> (html: String, finalURL: URL) {
         var req = URLRequest(url: url)
         req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        req.setValue("text/html,application/xhtml+xml", forHTTPHeaderField: "Accept")
+        req.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                     forHTTPHeaderField: "Accept")
+        req.setValue("zh-CN,zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
+        if let referer, !referer.isEmpty {
+            req.setValue(referer, forHTTPHeaderField: "Referer")
+        }
         req.timeoutInterval = 25
         let (data, resp) = try await URLSession.shared.data(for: req)
         if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
             throw NSError(domain: "ComicReader", code: http.statusCode,
                           userInfo: [NSLocalizedDescriptionKey: "网页返回 HTTP \(http.statusCode)，可能需要登录或限制访问"])
         }
+        let finalURL = resp.url ?? url
         let charset = (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type") ?? ""
         if charset.lowercased().contains("gb") {
             let gb = CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue))
-            if let s = String(data: data, encoding: String.Encoding(rawValue: gb)) { return s }
+            if let s = String(data: data, encoding: String.Encoding(rawValue: gb)) {
+                return (s, finalURL)
+            }
         }
-        return String(data: data, encoding: .utf8)
+        let html = String(data: data, encoding: .utf8)
             ?? String(data: data, encoding: .isoLatin1) ?? ""
+        return (html, finalURL)
     }
 }
 
@@ -194,42 +211,218 @@ enum Parser {
     }
 
     // MARK: chapter page images
+
+    /// Undo the escaping image URLs hide behind in scripts/JSON:
+    /// `https:\/\/cdn…\/1.jpg`, `…\u0026sign=…`, `&amp;` etc.
+    static func unescapeURLString(_ raw: String) -> String {
+        var s = decodeEntities(raw)
+        s = s.replacingOccurrences(of: "\\/", with: "/")
+        // \uXXXX escapes (common for & and / in embedded JSON)
+        if s.contains("\\u") {
+            var out = ""
+            var rest = Substring(s)
+            while let r = rest.range(of: "\\\\u([0-9a-fA-F]{4})",
+                                     options: .regularExpression) {
+                out += rest[..<r.lowerBound]
+                let hex = String(rest[r].dropFirst(2))
+                if let code = UInt32(hex, radix: 16),
+                   let scalar = UnicodeScalar(code) {
+                    out.append(Character(scalar))
+                }
+                rest = rest[r.upperBound...]
+            }
+            out += rest
+            s = out
+        }
+        return s.trimmingCharacters(in: CharacterSet(charactersIn: " \t\n\"'"))
+    }
+
+    /// Resolve a possibly-relative / protocol-relative / unencoded image
+    /// reference against the page URL. Returns nil for non-http(s) junk.
+    static func resolveImageURL(_ raw: String, base: URL) -> URL? {
+        var s = unescapeURLString(raw)
+        if s.isEmpty || s.hasPrefix("data:") || s.hasPrefix("blob:")
+            || s.hasPrefix("javascript:") { return nil }
+        if s.hasPrefix("//") { s = (base.scheme ?? "https") + ":" + s }
+        if let u = URL(string: s, relativeTo: base)?.absoluteURL,
+           u.scheme == "http" || u.scheme == "https" { return u }
+        // Spaces / non-ASCII in the path make URL(string:) fail; encode.
+        let allowed = CharacterSet.urlFragmentAllowed
+            .union(CharacterSet(charactersIn: ":/?#[]@!$&'()*+,;=%"))
+        if let enc = s.addingPercentEncoding(withAllowedCharacters: allowed),
+           let u = URL(string: enc, relativeTo: base)?.absoluteURL,
+           u.scheme == "http" || u.scheme == "https" { return u }
+        return nil
+    }
+
+    private static let imageExts = [".jpg", ".jpeg", ".png", ".webp", ".gif",
+                                    ".avif", ".bmp", ".heic", ".heif"]
+    private static func looksLikeImagePath(_ url: URL) -> Bool {
+        let path = url.path.lowercased()
+        return imageExts.contains(where: { path.hasSuffix($0) })
+    }
+    private static func isFurniture(_ url: URL) -> Bool {
+        // Site furniture, matched on path segments / file name so a legit
+        // page under e.g. /iconic-comic/ is not thrown away.
+        let path = url.path.lowercased()
+        let file = url.lastPathComponent.lowercased()
+        let badFiles = ["logo", "icon", "avatar", "banner", "qrcode", "qr-code",
+                        "placeholder", "loading", "sprite", "favicon",
+                        "blank", "spacer", "pixel", "thumb-default"]
+        if badFiles.contains(where: { file.hasPrefix($0) }) { return true }
+        let badDirs = ["/ads/", "/ad/", "/avatar/", "/avatars/", "/emoji/",
+                       "/emoticon/", "/qrcode/"]
+        return badDirs.contains(where: { path.contains($0) })
+    }
+
+    /// Largest candidate from a srcset value (`url 800w, url2 1600w` or
+    /// `url 1x, url2 2x`). URLs containing commas survive: candidates are
+    /// split on commas that are followed by a new URL-ish token.
+    static func bestSrcsetCandidate(_ srcset: String) -> String? {
+        var best: (url: String, score: Double)? = nil
+        for part in srcset.components(separatedBy: ",") {
+            let tokens = part.trimmingCharacters(in: .whitespaces)
+                .split(separator: " ").map(String.init)
+            guard let first = tokens.first, !first.isEmpty else { continue }
+            var score = 1.0
+            if tokens.count > 1 {
+                let d = tokens[1].lowercased()
+                if d.hasSuffix("w"), let v = Double(d.dropLast()) { score = v }
+                else if d.hasSuffix("x"), let v = Double(d.dropLast()) { score = v * 1000 }
+            }
+            if best == nil || score > best!.score { best = (first, score) }
+        }
+        return best?.url
+    }
+
+    /// Attribute value from a tag, quoted or unquoted.
+    private static func attrValue(_ attr: String, in tag: String) -> String? {
+        let patterns = ["\\b" + attr + "\\s*=\\s*[\"']([^\"']+)[\"']",
+                        "\\b" + attr + "\\s*=\\s*([^\\s>\"']+)"]
+        for pat in patterns {
+            if let m = regex(pat, in: tag).first,
+               let v = group(m, 1, in: tag), !v.isEmpty { return v }
+        }
+        return nil
+    }
+
     static func chapterImages(_ html: String, base: URL) -> [String] {
-        var urls: [String] = []
-        var seen = Set<String>()
-        func add(_ raw: String?) {
-            guard var s = raw else { return }
-            s = decodeEntities(s)
-            if s.hasPrefix("//") { s = (base.scheme ?? "https") + ":" + s }
-            guard let u = URL(string: s, relativeTo: base)?.absoluteURL else { return }
-            let lower = u.absoluteString.lowercased()
-            let exts = [".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif"]
-            guard exts.contains(where: { lower.contains($0) }) else { return }
-            let bad = ["logo", "icon", "avatar", "banner", "qrcode", "qr-code", "ads/", "/ad/", "placeholder", "loading", "sprite", "favicon"]
-            guard !bad.contains(where: { lower.contains($0) }) else { return }
-            let key = u.absoluteString.components(separatedBy: "?").first ?? u.absoluteString
-            guard !seen.contains(key) else { return }
-            seen.insert(key); urls.append(u.absoluteString)
-        }
-        for m in regex("<img[^>]+>", in: html) {
-            guard let tag = group(m, 0, in: html) else { continue }
-            var picked: String? = nil
-            for attr in ["data-original", "data-src", "data-lazy-src", "data-echo", "src"] {
-                if let am = regex("\(attr)=[\"']([^\"']+)[\"']", in: tag).first,
-                   let v = group(am, 1, in: tag), !v.hasPrefix("data:") { picked = v; break }
+        // Collect into an ordered, de-duplicated list. De-dupe on the FULL
+        // URL: some CDNs serve every page from one path differing only in
+        // the query (?page=1, ?page=2…), so stripping the query would
+        // collapse the whole chapter into a single image.
+        func collector() -> (add: (String?, Bool) -> Void, urls: () -> [String]) {
+            var urls: [String] = []
+            var seen = Set<String>()
+            let add: (String?, Bool) -> Void = { raw, requireExt in
+                guard let raw,
+                      let u = resolveImageURL(raw, base: base) else { return }
+                if requireExt && !looksLikeImagePath(u) { return }
+                if isFurniture(u) { return }
+                guard !seen.contains(u.absoluteString) else { return }
+                seen.insert(u.absoluteString)
+                urls.append(u.absoluteString)
             }
-            if picked == nil, let sm = regex("srcset=[\"']([^\"']+)[\"']", in: tag).first,
-               let v = group(sm, 1, in: tag) {
-                picked = v.split(separator: ",").last?.trimmingCharacters(in: .whitespaces).split(separator: " ").first.map(String.init)
-            }
-            add(picked)
+            return (add, { urls })
         }
-        if urls.count < 3 {   // images hidden in scripts
-            for m in regex("[\"'](https?://[^\"' ]+\\.(?:jpg|jpeg|png|webp|gif|avif)[^\"' ]*)[\"']", in: html) {
-                add(group(m, 1, in: html))
+
+        // 1) <img> / <picture><source> tags, incl. lazy-load attributes,
+        //    srcset (largest), and noscript fallbacks. Extensionless CDN
+        //    URLs are accepted here: an <img> on a chapter page is a page.
+        let imgBox = collector()
+        func scanImgTags(_ text: String) {
+            for m in regex("<img\\b[^>]*>", in: text) {
+                guard let tag = group(m, 0, in: text) else { continue }
+                // Skip 1x1 tracking pixels.
+                if let w = attrValue("width", in: tag), let wn = Double(w), wn <= 2,
+                   let h = attrValue("height", in: tag), let hn = Double(h), hn <= 2 {
+                    continue
+                }
+                var picked: String? = nil
+                for attr in ["data-original", "data-src", "data-lazy-src",
+                             "data-lazy", "data-echo", "data-url", "data-image",
+                             "data-pic", "data-full", "original-src"] {
+                    if let v = attrValue(attr, in: tag),
+                       !v.hasPrefix("data:"),
+                       let u = resolveImageURL(v, base: base), !isFurniture(u) {
+                        picked = v; break
+                    }
+                }
+                if picked == nil {
+                    for attr in ["data-srcset", "srcset"] {
+                        if let v = attrValue(attr, in: tag),
+                           let best = bestSrcsetCandidate(v) {
+                            picked = best; break
+                        }
+                    }
+                }
+                if picked == nil, let v = attrValue("src", in: tag),
+                   !v.hasPrefix("data:") { picked = v }
+                imgBox.add(picked, false)
+            }
+            for m in regex("<source\\b[^>]*>", in: text) {
+                guard let tag = group(m, 0, in: text) else { continue }
+                for attr in ["data-srcset", "srcset", "src"] {
+                    if let v = attrValue(attr, in: tag) {
+                        imgBox.add(attr.hasSuffix("srcset")
+                                   ? bestSrcsetCandidate(v) : v, false)
+                        break
+                    }
+                }
             }
         }
-        return urls
+        scanImgTags(html)
+        // Some sites entity-escape the noscript fallback markup.
+        if html.contains("&lt;img") || html.contains("&lt;source") {
+            let unescaped = html
+                .replacingOccurrences(of: "&lt;", with: "<")
+                .replacingOccurrences(of: "&gt;", with: ">")
+                .replacingOccurrences(of: "&quot;", with: "\"")
+            scanImgTags(unescaped)
+        }
+        let imgURLs = imgBox.urls()
+
+        // 2) Image lists embedded in scripts / JSON, e.g.
+        //    var chapterImages = ["https://…/1.jpg", …],
+        //    "urls": ["/uploads/…/1.jpg", …], escaped slashes included.
+        //    Always scanned: a chapter page can easily carry 3+ furniture
+        //    <img> tags (cover, recommendations) while the real pages live
+        //    only in a script array.
+        let scriptBox = collector()
+        let quotedImage = "[\"']((?:https?:)?//[^\"'\\s<>]+|/[^\"'\\s<>]+|"
+            + "[A-Za-z0-9_][^\"'\\s<>]*?\\.(?:jpg|jpeg|png|webp|gif|avif|bmp|heic|heif)"
+            + "(?:\\?[^\"'\\s<>]*)?)[\"']"
+        for m in regex("<script\\b[^>]*>(.*?)</script>", in: html) {
+            guard let rawBody = group(m, 1, in: html) else { continue }
+            // `https:\/\/cdn…` must be unescaped before it can match at all.
+            let body = rawBody.replacingOccurrences(of: "\\/", with: "/")
+            for im in regex(quotedImage, in: body) {
+                scriptBox.add(group(im, 1, in: body), true)
+            }
+        }
+        // JSON blobs outside <script> (application/json, data attributes…)
+        // and inline style backgrounds, only as a further fallback source.
+        let looseBox = collector()
+        let unescapedHTML = html.replacingOccurrences(of: "\\/", with: "/")
+        for m in regex(quotedImage, in: unescapedHTML) {
+            looseBox.add(group(m, 1, in: unescapedHTML), true)
+        }
+        for m in regex("url\\(\\s*[\"']?([^\"')]+)[\"']?\\s*\\)", in: html) {
+            looseBox.add(group(m, 1, in: html), true)
+        }
+        let scriptURLs = scriptBox.urls()
+        let looseURLs = looseBox.urls()
+
+        // A script array with several pages is the chapter list and beats
+        // whatever <img> furniture the page carries; otherwise prefer the
+        // visible <img> pages, then any loose URLs found.
+        if scriptURLs.count >= 3 && scriptURLs.count >= imgURLs.count {
+            return scriptURLs
+        }
+        if imgURLs.count >= 3 { return imgURLs }
+        if scriptURLs.count > imgURLs.count { return scriptURLs }
+        if !imgURLs.isEmpty { return imgURLs }
+        return looseURLs
     }
 
     // MARK: links
