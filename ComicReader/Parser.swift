@@ -76,6 +76,57 @@ enum Parser {
         t = t.replacingOccurrences(of: "(免费|在线|漫画|阅读|最新章节|全集|完结)$", with: "", options: .regularExpression)
         return t.trimmingCharacters(in: .whitespaces)
     }
+    /// The site's own name (og:site_name / application-name / <title>),
+    /// so crawled sites show e.g. 「包子漫画」instead of just the domain.
+    static func siteName(_ html: String, host: String?, allowTitleFallback: Bool = true) -> String? {
+        func meta(_ key: String) -> String? {
+            let patterns = [
+                "<meta[^>]+(?:property|name)=[\"']" + key + "[\"'][^>]+content=[\"']([^\"']+)[\"']",
+                "<meta[^>]+content=[\"']([^\"']+)[\"'][^>]+(?:property|name)=[\"']" + key + "[\"']",
+            ]
+            for pat in patterns {
+                if let m = regex(pat, in: html).first, let v = group(m, 1, in: html) {
+                    let name = cleanSiteName(decodeEntities(v))
+                    if let name, name != host { return name }
+                }
+            }
+            return nil
+        }
+        if let n = meta("og:site_name") { return n }
+        if let n = meta("application-name") { return n }
+        // <title> fallback only on the start/home page, otherwise a comic
+        // detail page title would be mistaken for the site name.
+        guard allowTitleFallback, let m = regex("<title[^>]*>(.*?)</title>", in: html).first,
+              let t = group(m, 1, in: html) else { return nil }
+        // Titles look like 「站名 - 免费在线漫画」or「首页 | 站名」: split and
+        // drop generic slogan segments, prefer one that sounds like a site.
+        let generic = ["首页", "主页", "免费漫画", "在线漫画", "漫画阅读", "在线阅读",
+                       "最新章节", "漫画全集", "免费在线阅读", "手机版", "官网"]
+        var segments: [String] = []
+        for part in stripTags(t).components(separatedBy: CharacterSet(charactersIn: "-|_—–·")) {
+            if let name = cleanSiteName(part), name != host,
+               !generic.contains(name) { segments.append(name) }
+        }
+        if let hit = segments.first(where: {
+            $0.contains("漫画") || $0.contains("漫畫") || $0.lowercased().contains("comic")
+                || $0.lowercased().contains("manga")
+        }) { return hit }
+        return segments.first
+    }
+    static func cleanSiteName(_ raw: String) -> String? {
+        var t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        t = t.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+        // Strip trailing slogan words but keep 漫画 itself (often part of the name).
+        t = t.replacingOccurrences(of: "(免费|在线阅读|最新章节|全集|完结|手机版|官网)+$",
+                                   with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespaces)
+        guard t.count >= 2, t.count <= 30 else { return nil }
+        // Reject things that are really just a domain / URL.
+        if t.contains("://") || t.range(of: "^[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$",
+                                         options: .regularExpression) != nil { return nil }
+        return t
+    }
+
     static func metaImage(_ html: String, base: URL) -> String? {
         if let m = regex("<meta[^>]+property=[\"']og:image[\"'][^>]+content=[\"']([^\"']+)[\"']", in: html).first,
            let u = group(m, 1, in: html) { return URL(string: decodeEntities(u), relativeTo: base)?.absoluteString }
