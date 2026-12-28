@@ -4,6 +4,18 @@ import Compression
 import PDFKit
 import Network
 
+/// One-shot gate for racing work against a timeout (top-level: Swift
+/// forbids nesting a type inside a generic function).
+private final class TimeoutGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    func claim() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if done { return false }
+        done = true; return true
+    }
+}
+
 @MainActor
 final class LibraryStore: ObservableObject {
     @Published var comics: [Comic] = []
@@ -478,16 +490,7 @@ final class LibraryStore: ObservableObject {
         _ seconds: TimeInterval,
         _ work: @escaping () async throws -> T
     ) async throws -> T {
-        final class Gate: @unchecked Sendable {
-            private let lock = NSLock()
-            private var done = false
-            func claim() -> Bool {
-                lock.lock(); defer { lock.unlock() }
-                if done { return false }
-                done = true; return true
-            }
-        }
-        let gate = Gate()
+        let gate = TimeoutGate()
         return try await withCheckedThrowingContinuation { cont in
             Task {
                 do {
