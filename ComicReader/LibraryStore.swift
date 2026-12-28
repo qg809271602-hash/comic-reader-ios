@@ -587,9 +587,25 @@ struct CrawlCheckpoint: Codable {
 enum LocalImporter {
     static let imageExts: Set<String> = ["jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif", "avif"]
     static let archiveExts: Set<String> = ["zip", "cbz"]
+    /// Formats we know but cannot read yet (no library): say so plainly.
+    static let unsupportedExts: Set<String> = ["rar", "cbr", "7z", "mobi", "azw", "azw3", "kfx"]
     static func isSupportedFile(_ name: String) -> Bool {
         let ext = (name as NSString).pathExtension.lowercased()
-        return imageExts.contains(ext) || archiveExts.contains(ext) || ext == "pdf"
+        return imageExts.contains(ext) || archiveExts.contains(ext)
+            || ext == "pdf" || ext == "epub"
+    }
+    static func unsupportedMessage(_ name: String) -> String {
+        let ext = (name as NSString).pathExtension.lowercased()
+        switch ext {
+        case "rar", "cbr":
+            return "暂不支持 RAR/CBR 压缩包：\(name)。请先解压，或重新打包成 zip/cbz 再导入。"
+        case "7z":
+            return "暂不支持 7z 压缩包：\(name)。请先解压，或重新打包成 zip/cbz 再导入。"
+        case "mobi", "azw", "azw3", "kfx":
+            return "暂不支持 MOBI/AZW3 电子书：\(name)。请转换成 EPUB、PDF 或 zip 图片包再导入。"
+        default:
+            return "不支持的文件类型：\(name)（支持 zip/cbz、EPUB、PDF、图片）"
+        }
     }
     private static func fail(_ msg: String) -> NSError {
         NSError(domain: "ComicReader", code: 1, userInfo: [NSLocalizedDescriptionKey: msg])
@@ -662,19 +678,30 @@ enum LocalImporter {
     static func comicFromZip(title: String, data: Data) throws -> Comic {
         let all = try ZipReader.list(in: data)
         var images: [ZipReader.Entry] = []
-        var nestedArchives = 0, otherFiles = 0
+        var nested: [ZipReader.Entry] = []
+        var unsupportedNested = 0, otherFiles = 0
         for e in all {
             let base = (e.path as NSString).lastPathComponent
             if e.path.hasSuffix("/") || e.path.hasPrefix("__MACOSX/")
                 || base.hasPrefix(".") { continue }
             let ext = (e.path as NSString).pathExtension.lowercased()
             if imageExts.contains(ext) { images.append(e) }
-            else if archiveExts.contains(ext) || ext == "rar" || ext == "7z" { nestedArchives += 1 }
+            else if archiveExts.contains(ext) || ext == "epub" { nested.append(e) }
+            else if unsupportedExts.contains(ext) { unsupportedNested += 1 }
             else { otherFiles += 1 }
+        }
+        // Nested zip/cbz/epub inside: expand recursively (inner pack name
+        // becomes the chapter grouping). This path holds pages in memory,
+        // so it is only used when nesting is actually present.
+        if !nested.isEmpty {
+            let chapters = try zipChapterData(data: data, depth: 0)
+            return try makeComic(title: title, chapters: chapters)
         }
         guard !images.isEmpty else {
             var why = "压缩包里没有可导入的图片（共 \(all.count) 个条目"
-            if nestedArchives > 0 { why += "，其中 \(nestedArchives) 个是嵌套压缩包，请先解开再导入" }
+            if unsupportedNested > 0 {
+                why += "，其中 \(unsupportedNested) 个是 RAR/7z/MOBI 等暂不支持的嵌套包，请先解开或转成 zip/cbz"
+            }
             if otherFiles > 0 { why += "，\(otherFiles) 个是非图片文件" }
             throw fail(why + "）")
         }
@@ -738,6 +765,190 @@ enum LocalImporter {
         return comic
     }
 
+    /// Expand a zip/cbz into chapters, recursing into nested zip/cbz/epub
+    /// entries (max depth 3). Inner packs group by their file name; loose
+    /// images group by folder as usual. Pages are held in memory here.
+    static func zipChapterData(data: Data, depth: Int) throws -> [ChapterData] {
+        guard depth <= 3 else { throw fail("压缩包嵌套太深（超过 3 层），请解开几层再导入") }
+        let all = try ZipReader.list(in: data)
+        var imageEntries: [(path: String, data: Data)] = []
+        var chapters: [ChapterData] = []
+        var unsupported = 0
+        for e in all.sorted(by: { naturalLess($0.path, $1.path) }) {
+            let base = (e.path as NSString).lastPathComponent
+            if e.path.hasSuffix("/") || e.path.hasPrefix("__MACOSX/")
+                || base.hasPrefix(".") { continue }
+            let ext = (e.path as NSString).pathExtension.lowercased()
+            if imageExts.contains(ext) {
+                if let raw = try? ZipReader.extract(e, from: data) {
+                    imageEntries.append((e.path, raw))
+                }
+            } else if archiveExts.contains(ext) {
+                let inner = try ZipReader.extract(e, from: data)
+                let innerTitle = (base as NSString).deletingPathExtension
+                for ch in try zipChapterData(data: inner, depth: depth + 1) {
+                    let title = ch.title == "全一话" ? innerTitle
+                        : "\(innerTitle) · \(ch.title)"
+                    chapters.append((title, ch.pages))
+                }
+            } else if ext == "epub" {
+                let inner = try ZipReader.extract(e, from: data)
+                let innerTitle = (base as NSString).deletingPathExtension
+                let pages = try epubPages(data: inner)
+                if !pages.isEmpty { chapters.append((innerTitle, pages)) }
+            } else if unsupportedExts.contains(ext) {
+                unsupported += 1
+            }
+        }
+        if !imageEntries.isEmpty {
+            chapters = groupChapters(entries: imageEntries, rootTitle: "全一话") + chapters
+        }
+        guard !chapters.isEmpty else {
+            if unsupported > 0 {
+                throw fail("包里只有 RAR/7z/MOBI 等暂不支持的嵌套文件，请先解开或转成 zip/cbz/EPUB")
+            }
+            throw fail("压缩包里没有可导入的图片")
+        }
+        return chapters
+    }
+
+    /// EPUB is a zip: read container.xml -> OPF, walk the spine in order,
+    /// collect each document's images; fall back to manifest images sorted.
+    static func epubPages(data: Data) throws -> [(name: String, data: Data)] {
+        let all = try ZipReader.list(in: data)
+        var byPath: [String: ZipReader.Entry] = [:]
+        for e in all { byPath[e.path] = e }
+        func text(of path: String) -> String? {
+            guard let e = byPath[path],
+                  let raw = try? ZipReader.extract(e, from: data) else { return nil }
+            return String(data: raw, encoding: .utf8)
+                ?? String(data: raw, encoding: .isoLatin1)
+        }
+        func attr(_ tag: String, _ name: String) -> String? {
+            guard let r = tag.range(of: "\\b" + name + "\\s*=\\s*[\"']([^\"']+)[\"']",
+                                    options: .regularExpression) else { return nil }
+            let hit = String(tag[r])
+            guard let q1 = hit.firstIndex(where: { $0 == "\"" || $0 == "'" }),
+                  let q2 = hit.lastIndex(where: { $0 == "\"" || $0 == "'" }),
+                  q1 < q2 else { return nil }
+            return String(hit[hit.index(after: q1)..<q2])
+        }
+        func tags(_ xml: String, _ name: String) -> [String] {
+            var out: [String] = []
+            var rest = Substring(xml)
+            while let r = rest.range(of: "<" + name + "\\b[^>]*>",
+                                     options: [.regularExpression, .caseInsensitive]) {
+                out.append(String(rest[r]))
+                rest = rest[r.upperBound...]
+            }
+            return out
+        }
+        func resolve(_ href: String, relativeTo dir: String) -> String {
+            let clean = href.removingPercentEncoding ?? href
+            let joined = dir.isEmpty ? clean : dir + "/" + clean
+            var parts: [String] = []
+            for part in joined.split(separator: "/").map(String.init) {
+                if part == ".." { if !parts.isEmpty { parts.removeLast() } }
+                else if part != "." { parts.append(part) }
+            }
+            return parts.joined(separator: "/")
+        }
+        // Locate the OPF.
+        var opfPath: String? = nil
+        if let container = text(of: "META-INF/container.xml") {
+            for tag in tags(container, "rootfile") {
+                if let full = attr(tag, "full-path") { opfPath = full; break }
+            }
+        }
+        if opfPath == nil {
+            opfPath = all.first { $0.path.lowercased().hasSuffix(".opf") }?.path
+        }
+        var pages: [(name: String, data: Data)] = []
+        var seen = Set<String>()
+        func addImage(_ path: String) {
+            guard !seen.contains(path), let e = byPath[path],
+                  imageExts.contains((path as NSString).pathExtension.lowercased()),
+                  let raw = try? ZipReader.extract(e, from: data) else { return }
+            seen.insert(path)
+            pages.append(((path as NSString).lastPathComponent, raw))
+        }
+        if let opfPath, let opf = text(of: opfPath) {
+            let opfDir = (opfPath as NSString).deletingLastPathComponent
+            var manifest: [String: String] = [:]   // id -> resolved href
+            for tag in tags(opf, "item") {
+                if let id = attr(tag, "id"), let href = attr(tag, "href") {
+                    manifest[id] = resolve(href, relativeTo: opfDir)
+                }
+            }
+            var spineDocs: [String] = []
+            for tag in tags(opf, "itemref") {
+                if let idref = attr(tag, "idref"), let href = manifest[idref] {
+                    spineDocs.append(href)
+                }
+            }
+            for doc in spineDocs {
+                let ext = (doc as NSString).pathExtension.lowercased()
+                if imageExts.contains(ext) { addImage(doc); continue }
+                guard let html = text(of: doc) else { continue }
+                let docDir = (doc as NSString).deletingLastPathComponent
+                // <img src>, <image xlink:href/href> in document order.
+                var rest = Substring(html)
+                while let r = rest.range(
+                    of: "(?:src|xlink:href|href)\\s*=\\s*[\"']([^\"']+)[\"']",
+                    options: [.regularExpression, .caseInsensitive]) {
+                    let hit = String(rest[r])
+                    if let q1 = hit.firstIndex(where: { $0 == "\"" || $0 == "'" }),
+                       let q2 = hit.lastIndex(where: { $0 == "\"" || $0 == "'" }),
+                       q1 < q2 {
+                        let href = String(hit[hit.index(after: q1)..<q2])
+                        if imageExts.contains((href as NSString).pathExtension.lowercased()) {
+                            addImage(resolve(href, relativeTo: docDir))
+                        }
+                    }
+                    rest = rest[r.upperBound...]
+                }
+            }
+            if pages.isEmpty {
+                // No spine images: manifest images in natural order.
+                for href in manifest.values.sorted(by: naturalLess) { addImage(href) }
+            }
+        }
+        if pages.isEmpty {
+            // Last resort: every image entry in the pack, natural order.
+            for e in all.sorted(by: { naturalLess($0.path, $1.path) }) {
+                addImage(e.path)
+            }
+        }
+        return pages
+    }
+
+    /// EPUB metadata (dc:title / dc:creator) from the OPF, if present.
+    static func epubMeta(data: Data) -> (title: String?, author: String?) {
+        guard let all = try? ZipReader.list(in: data),
+              let opfEntry = all.first(where: { $0.path.lowercased().hasSuffix(".opf") }),
+              let raw = try? ZipReader.extract(opfEntry, from: data),
+              let opf = String(data: raw, encoding: .utf8) else { return (nil, nil) }
+        func dc(_ name: String) -> String? {
+            guard let r = opf.range(of: "<dc:" + name + "[^>]*>([^<]+)</dc:" + name + ">",
+                                    options: [.regularExpression, .caseInsensitive]) else { return nil }
+            let hit = String(opf[r])
+            guard let gt = hit.firstIndex(of: ">"),
+                  let lt = hit.lastIndex(of: "<"), gt < lt else { return nil }
+            let v = hit[hit.index(after: gt)..<lt]
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return v.isEmpty ? nil : v
+        }
+        return (dc("title"), dc("creator"))
+    }
+
+    static func comicFromEPUB(title: String, data: Data) throws -> Comic {
+        let pages = try epubPages(data: data)
+        guard !pages.isEmpty else { throw fail("EPUB 里没有找到图片页面") }
+        let meta = epubMeta(data: data)
+        return try makeComic(title: meta.title ?? title,
+                             chapters: [("全一话", pages)], author: meta.author)
+    }
+
     static func comicFromPDF(title: String, data: Data) throws -> Comic {
         guard let doc = PDFDocument(data: data), doc.pageCount > 0 else {
             throw fail("PDF 打不开或没有页面")
@@ -775,14 +986,16 @@ enum LocalImporter {
         let ext = (name as NSString).pathExtension.lowercased()
         let title = (name as NSString).deletingPathExtension
         if archiveExts.contains(ext) { return try comicFromZip(title: title, data: data) }
+        if ext == "epub" { return try comicFromEPUB(title: title, data: data) }
         if ext == "pdf" { return try comicFromPDF(title: title, data: data) }
         if imageExts.contains(ext) {
             return try makeComic(title: title, chapters: [("全一话", [(name, data)])])
         }
+        if unsupportedExts.contains(ext) { throw fail(unsupportedMessage(name)) }
         // Unknown extension: sniff magic bytes.
         if data.starts(with: [0x50, 0x4B]) { return try comicFromZip(title: title, data: data) }
         if data.starts(with: Array("%PDF".utf8)) { return try comicFromPDF(title: title, data: data) }
-        throw fail("不支持的文件类型：\(name)（支持 zip/cbz、PDF、图片）")
+        throw fail(unsupportedMessage(name))
     }
 
     /// Files-app picks: archives/PDFs each become a comic, loose images one comic,
@@ -802,6 +1015,8 @@ enum LocalImporter {
             let title = url.deletingPathExtension().lastPathComponent
             if archiveExts.contains(ext) {
                 comics.append(try comicFromZip(title: title, data: try Data(contentsOf: url, options: .mappedIfSafe)))
+            } else if ext == "epub" {
+                comics.append(try comicFromEPUB(title: title, data: try Data(contentsOf: url, options: .mappedIfSafe)))
             } else if ext == "pdf" {
                 comics.append(try comicFromPDF(title: title, data: try Data(contentsOf: url)))
             } else if imageExts.contains(ext) {
@@ -811,7 +1026,7 @@ enum LocalImporter {
             }
         }
         if comics.isEmpty && looseImages.isEmpty && !unsupported.isEmpty {
-            throw fail("不支持的文件：\(unsupported.joined(separator: "、"))（支持 zip/cbz、PDF、图片、文件夹；rar/7z 请先解压）")
+            throw fail(unsupported.map { unsupportedMessage($0) }.joined(separator: "\n"))
         }
         if !looseImages.isEmpty {
             let pages = looseImages.sorted { naturalLess($0.name, $1.name) }
@@ -829,16 +1044,44 @@ enum LocalImporter {
             throw fail("文件夹读不了")
         }
         var entries: [(path: String, data: Data)] = []
+        var packChapters: [ChapterData] = []
+        var unsupported = 0
         let base = folder.path.hasSuffix("/") ? folder.path : folder.path + "/"
         for case let file as URL in walker {
-            guard imageExts.contains(file.pathExtension.lowercased()) else { continue }
+            let ext = file.pathExtension.lowercased()
             let rel = file.path.hasPrefix(base) ? String(file.path.dropFirst(base.count))
                                                : file.lastPathComponent
-            if let data = try? Data(contentsOf: file) { entries.append((rel, data)) }
+            if imageExts.contains(ext) {
+                if let data = try? Data(contentsOf: file) { entries.append((rel, data)) }
+            } else if archiveExts.contains(ext) || ext == "epub" {
+                // Packs inside the folder import too, grouped by pack name.
+                guard let data = try? Data(contentsOf: file, options: .mappedIfSafe)
+                else { continue }
+                let packTitle = file.deletingPathExtension().lastPathComponent
+                if ext == "epub" {
+                    let pages = try epubPages(data: data)
+                    if !pages.isEmpty { packChapters.append((packTitle, pages)) }
+                } else {
+                    for ch in try zipChapterData(data: data, depth: 0) {
+                        let title = ch.title == "全一话" ? packTitle
+                            : "\(packTitle) · \(ch.title)"
+                        packChapters.append((title, ch.pages))
+                    }
+                }
+            } else if unsupportedExts.contains(ext) {
+                unsupported += 1
+            }
         }
-        guard !entries.isEmpty else { throw fail("文件夹里没有图片") }
-        return try makeComic(title: folder.lastPathComponent,
-                             chapters: groupChapters(entries: entries, rootTitle: "全一话"))
+        var chapters = entries.isEmpty ? []
+            : groupChapters(entries: entries, rootTitle: "全一话")
+        chapters += packChapters.sorted { naturalLess($0.title, $1.title) }
+        guard !chapters.isEmpty else {
+            if unsupported > 0 {
+                throw fail("文件夹里只有 RAR/7z/MOBI 等暂不支持的文件，请先解压或转成 zip/cbz/EPUB")
+            }
+            throw fail("文件夹里没有图片或压缩包")
+        }
+        return try makeComic(title: folder.lastPathComponent, chapters: chapters)
     }
 }
 
