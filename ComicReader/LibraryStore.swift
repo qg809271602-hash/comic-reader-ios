@@ -656,11 +656,86 @@ enum LocalImporter {
         }
     }
 
+    /// Stream a zip/cbz to disk entry by entry (never hold the whole
+    /// decompressed archive in memory: a 60MB pack can expand to several
+    /// hundred MB and get the app killed).
     static func comicFromZip(title: String, data: Data) throws -> Comic {
-        let entries = try ZipReader.entries(in: data)
-            .filter { imageExts.contains(($0.path as NSString).pathExtension.lowercased()) }
-        guard !entries.isEmpty else { throw fail("压缩包里没有图片") }
-        return try makeComic(title: title, chapters: groupChapters(entries: entries, rootTitle: "全一话"))
+        let all = try ZipReader.list(in: data)
+        var images: [ZipReader.Entry] = []
+        var nestedArchives = 0, otherFiles = 0
+        for e in all {
+            let base = (e.path as NSString).lastPathComponent
+            if e.path.hasSuffix("/") || e.path.hasPrefix("__MACOSX/")
+                || base.hasPrefix(".") { continue }
+            let ext = (e.path as NSString).pathExtension.lowercased()
+            if imageExts.contains(ext) { images.append(e) }
+            else if archiveExts.contains(ext) || ext == "rar" || ext == "7z" { nestedArchives += 1 }
+            else { otherFiles += 1 }
+        }
+        guard !images.isEmpty else {
+            var why = "压缩包里没有可导入的图片（共 \(all.count) 个条目"
+            if nestedArchives > 0 { why += "，其中 \(nestedArchives) 个是嵌套压缩包，请先解开再导入" }
+            if otherFiles > 0 { why += "，\(otherFiles) 个是非图片文件" }
+            throw fail(why + "）")
+        }
+        // Group by folder like groupChapters, but on entry metadata.
+        var items = images
+        let tops = Set(items.map { $0.path.split(separator: "/").first.map(String.init) ?? "" })
+        if tops.count == 1, let top = tops.first, !top.isEmpty,
+           items.allSatisfy({ $0.path.contains("/") }) {
+            items = items.map { e in
+                var c = e; c.path = String(e.path.dropFirst(top.count + 1)); return c
+            }
+        }
+        var byFolder: [String: [ZipReader.Entry]] = [:]
+        for e in items {
+            let parts = e.path.split(separator: "/").map(String.init)
+            let folder = parts.dropLast().joined(separator: "/")
+            byFolder[folder, default: []].append(e)
+        }
+        let parsed = Parser.authorFromName(title)
+        var comic = Comic(title: parsed.title.isEmpty ? "本地漫画" : parsed.title,
+                          author: parsed.author)
+        let dir = LibraryStore.localRoot.appendingPathComponent(comic.id.uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var built: [Chapter] = []
+        var failures: [String] = []
+        for (ci, folder) in byFolder.keys.sorted(by: naturalLess).enumerated() {
+            let pages = (byFolder[folder] ?? []).sorted {
+                naturalLess(($0.path as NSString).lastPathComponent,
+                            ($1.path as NSString).lastPathComponent)
+            }
+            let sub = String(format: "%03d", ci + 1)
+            let chDir = dir.appendingPathComponent(sub, isDirectory: true)
+            try FileManager.default.createDirectory(at: chDir, withIntermediateDirectories: true)
+            var names: [String] = []
+            for e in pages {
+                do {
+                    let raw = try ZipReader.extract(e, from: data)
+                    let ext = (e.path as NSString).pathExtension.lowercased()
+                    let file = String(format: "%04d.%@", names.count + 1,
+                                      ext.isEmpty ? "jpg" : ext)
+                    try raw.write(to: chDir.appendingPathComponent(file))
+                    names.append("\(sub)/\(file)")
+                } catch {
+                    failures.append("\((e.path as NSString).lastPathComponent)：\(error.localizedDescription)")
+                }
+            }
+            if !names.isEmpty {
+                let chTitle = folder.isEmpty ? "全一话"
+                    : (folder.split(separator: "/").last.map(String.init) ?? folder)
+                built.append(Chapter(title: chTitle, localImages: names,
+                                     number: Double(built.count + 1)))
+            }
+        }
+        guard !built.isEmpty else {
+            try? FileManager.default.removeItem(at: dir)
+            let detail = failures.prefix(3).joined(separator: "；")
+            throw fail("压缩包里的 \(images.count) 张图片全部解压失败。\(detail)")
+        }
+        comic.chapters = built
+        comic.coverLocalFile = built.first?.localImages.first
+        return comic
     }
 
     static func comicFromPDF(title: String, data: Data) throws -> Comic {
@@ -715,6 +790,7 @@ enum LocalImporter {
     static func importURLs(_ urls: [URL]) throws -> [Comic] {
         var comics: [Comic] = []
         var looseImages: [(name: String, data: Data)] = []
+        var unsupported: [String] = []
         for url in urls {
             var isDir: ObjCBool = false
             FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
@@ -725,12 +801,17 @@ enum LocalImporter {
             let ext = url.pathExtension.lowercased()
             let title = url.deletingPathExtension().lastPathComponent
             if archiveExts.contains(ext) {
-                comics.append(try comicFromZip(title: title, data: try Data(contentsOf: url)))
+                comics.append(try comicFromZip(title: title, data: try Data(contentsOf: url, options: .mappedIfSafe)))
             } else if ext == "pdf" {
                 comics.append(try comicFromPDF(title: title, data: try Data(contentsOf: url)))
             } else if imageExts.contains(ext) {
                 looseImages.append((url.lastPathComponent, try Data(contentsOf: url)))
+            } else {
+                unsupported.append(url.lastPathComponent)
             }
+        }
+        if comics.isEmpty && looseImages.isEmpty && !unsupported.isEmpty {
+            throw fail("不支持的文件：\(unsupported.joined(separator: "、"))（支持 zip/cbz、PDF、图片、文件夹；rar/7z 请先解压）")
         }
         if !looseImages.isEmpty {
             let pages = looseImages.sorted { naturalLess($0.name, $1.name) }
@@ -761,9 +842,22 @@ enum LocalImporter {
     }
 }
 
-// MARK: - Minimal ZIP reader (stored + deflate, via the central directory)
+// MARK: - ZIP reader (stored + deflate, via the central directory)
+//
+// Parses the central directory first (so data-descriptor entries, flag
+// bit 3, work fine), then extracts one entry at a time. Handles Zip64
+// sizes/offsets, UTF-8 and GBK/GB18030 file names, and reports specific
+// errors instead of silently skipping entries.
 
 enum ZipReader {
+    struct Entry {
+        var path: String
+        var method: Int
+        var flags: Int
+        var compSize: Int
+        var rawSize: Int
+        var localOff: Int
+    }
     private static func fail(_ msg: String) -> NSError {
         NSError(domain: "ComicReader", code: 2, userInfo: [NSLocalizedDescriptionKey: msg])
     }
@@ -773,59 +867,112 @@ enum ZipReader {
     private static func u32(_ d: Data, _ off: Int) -> Int {
         Int(d[off]) | (Int(d[off + 1]) << 8) | (Int(d[off + 2]) << 16) | (Int(d[off + 3]) << 24)
     }
+    private static func u64(_ d: Data, _ off: Int) -> Int {
+        var v: UInt64 = 0
+        for k in 0..<8 { v |= UInt64(d[off + k]) << (8 * k) }
+        return v > UInt64(Int.max) ? Int.max : Int(v)
+    }
+    private static func decodeName(_ bytes: [UInt8], flags: Int) -> String {
+        if flags & 0x800 != 0, let s = String(bytes: bytes, encoding: .utf8) { return s }
+        // No UTF-8 flag: Chinese packs are usually GBK/GB18030.
+        let gb = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
+            CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
+        if let s = String(bytes: bytes, encoding: gb) { return s }
+        return String(bytes: bytes, encoding: .utf8)
+            ?? String(bytes: bytes, encoding: .isoLatin1) ?? ""
+    }
 
-    static func entries(in data: Data) throws -> [(path: String, data: Data)] {
-        let bytes = [UInt8](data)
-        guard bytes.count > 22 else { throw fail("不是有效的 zip 文件") }
-        // Find End Of Central Directory (scan backwards, comment up to 64K).
+    static func list(in data: Data) throws -> [Entry] {
+        let count = data.count
+        guard count > 22 else { throw fail("不是有效的 zip 文件（文件太小）") }
         var eocd = -1
-        let floor = max(0, bytes.count - 22 - 65536)
-        var i = bytes.count - 22
+        let floor = max(0, count - 22 - 65536)
+        var i = count - 22
         while i >= floor {
-            if bytes[i] == 0x50, bytes[i + 1] == 0x4B, bytes[i + 2] == 0x05, bytes[i + 3] == 0x06 {
+            if data[i] == 0x50, data[i + 1] == 0x4B, data[i + 2] == 0x05, data[i + 3] == 0x06 {
                 eocd = i; break
             }
             i -= 1
         }
-        guard eocd >= 0 else { throw fail("不是有效的 zip 文件") }
-        let count = u16(data, eocd + 10)
+        guard eocd >= 0 else {
+            throw fail("不是有效的 zip 文件（找不到中央目录，文件可能损坏或不是 zip）")
+        }
+        var total = u16(data, eocd + 10)
         var pos = u32(data, eocd + 16)
-        var out: [(path: String, data: Data)] = []
-        for _ in 0..<count {
-            guard pos + 46 <= bytes.count, u32(data, pos) == 0x02014B50 else { break }
+        // Zip64 end-of-central-directory, when the classic fields saturate.
+        if total == 0xFFFF || pos == 0xFFFFFFFF {
+            let loc = eocd - 20
+            guard loc >= 0, u32(data, loc) == 0x07064B50 else {
+                throw fail("Zip64 压缩包目录损坏，无法读取")
+            }
+            let eocd64 = u64(data, loc + 8)
+            guard eocd64 + 56 <= count, u32(data, eocd64) == 0x06064B50 else {
+                throw fail("Zip64 压缩包目录损坏，无法读取")
+            }
+            total = u64(data, eocd64 + 32)
+            pos = u64(data, eocd64 + 48)
+        }
+        var out: [Entry] = []
+        out.reserveCapacity(min(total, 100_000))
+        for _ in 0..<total {
+            guard pos + 46 <= count, u32(data, pos) == 0x02014B50 else {
+                throw fail("zip 中央目录损坏（第 \(out.count + 1) 个条目处）")
+            }
+            let flags = u16(data, pos + 8)
             let method = u16(data, pos + 10)
-            let compSize = u32(data, pos + 20)
-            let rawSize = u32(data, pos + 24)
+            var compSize = u32(data, pos + 20)
+            var rawSize = u32(data, pos + 24)
             let nameLen = u16(data, pos + 28)
             let extraLen = u16(data, pos + 30)
             let commentLen = u16(data, pos + 32)
-            let localOff = u32(data, pos + 42)
+            var localOff = u32(data, pos + 42)
             let nameStart = pos + 46
-            guard nameStart + nameLen <= bytes.count else { break }
-            let nameBytes = Array(bytes[nameStart..<(nameStart + nameLen)])
-            let name = String(bytes: nameBytes, encoding: .utf8)
-                ?? String(bytes: nameBytes, encoding: .isoLatin1) ?? ""
+            guard nameStart + nameLen + extraLen <= count else {
+                throw fail("zip 中央目录损坏（条目名越界）")
+            }
+            let name = decodeName(Array(data[nameStart..<(nameStart + nameLen)]), flags: flags)
+            // Zip64 extra field (0x0001): 8-byte values in raw/comp/offset order,
+            // present only for fields that saturated at 0xFFFFFFFF.
+            var ex = nameStart + nameLen
+            let exEnd = ex + extraLen
+            while ex + 4 <= exEnd {
+                let tag = u16(data, ex), size = u16(data, ex + 2)
+                if tag == 0x0001 {
+                    var p = ex + 4
+                    if rawSize == 0xFFFFFFFF, p + 8 <= exEnd { rawSize = u64(data, p); p += 8 }
+                    if compSize == 0xFFFFFFFF, p + 8 <= exEnd { compSize = u64(data, p); p += 8 }
+                    if localOff == 0xFFFFFFFF, p + 8 <= exEnd { localOff = u64(data, p); p += 8 }
+                }
+                ex += 4 + size
+            }
             pos = nameStart + nameLen + extraLen + commentLen
-            if name.hasSuffix("/") || name.hasPrefix("__MACOSX/")
-                || (name as NSString).lastPathComponent.hasPrefix(".") { continue }
-            guard compSize != 0xFFFFFFFF, rawSize != 0xFFFFFFFF else {
-                throw fail("暂不支持 Zip64 大压缩包")
-            }
-            // Local header: data follows its own name/extra lengths.
-            guard localOff + 30 <= bytes.count, u32(data, localOff) == 0x04034B50 else { continue }
-            let dataStart = localOff + 30 + u16(data, localOff + 26) + u16(data, localOff + 28)
-            guard dataStart + compSize <= bytes.count else { continue }
-            let comp = data.subdata(in: dataStart..<(dataStart + compSize))
-            switch method {
-            case 0:
-                out.append((name, comp))
-            case 8:
-                if let raw = inflate(comp, rawSize: rawSize) { out.append((name, raw)) }
-            default:
-                continue   // bzip2/lzma etc. not supported; skip entry
-            }
+            out.append(Entry(path: name, method: method, flags: flags,
+                             compSize: compSize, rawSize: rawSize, localOff: localOff))
         }
         return out
+    }
+
+    static func extract(_ e: Entry, from data: Data) throws -> Data {
+        if e.flags & 0x1 != 0 { throw fail("条目已加密，需要密码") }
+        guard e.localOff + 30 <= data.count, u32(data, e.localOff) == 0x04034B50 else {
+            throw fail("条目数据位置损坏")
+        }
+        let dataStart = e.localOff + 30 + u16(data, e.localOff + 26) + u16(data, e.localOff + 28)
+        guard dataStart >= 0, dataStart + e.compSize <= data.count else {
+            throw fail("条目数据不完整（文件可能没下载全）")
+        }
+        let comp = data.subdata(in: dataStart..<(dataStart + e.compSize))
+        switch e.method {
+        case 0:
+            return comp
+        case 8:
+            guard let raw = inflate(comp, rawSize: e.rawSize) else {
+                throw fail("deflate 解压失败（数据损坏）")
+            }
+            return raw
+        default:
+            throw fail("不支持的压缩方式 method \(e.method)（如 bzip2/lzma，请重新打包为普通 zip）")
+        }
     }
 
     /// Raw DEFLATE via Compression (COMPRESSION_ZLIB decodes the raw stream zip uses).
