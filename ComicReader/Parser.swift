@@ -127,6 +127,66 @@ enum Parser {
         return t
     }
 
+    /// Author of a comic detail / chapter page, if the page states one:
+    /// meta author tags first, then 「作者：XXX」style text. Nil if unknown.
+    static func author(_ html: String) -> String? {
+        for key in ["author", "article:author", "dc.creator", "og:author", "twitter:creator"] {
+            let patterns = [
+                "<meta[^>]+(?:property|name)=[\"']" + key + "[\"'][^>]+content=[\"']([^\"']+)[\"']",
+                "<meta[^>]+content=[\"']([^\"']+)[\"'][^>]+(?:property|name)=[\"']" + key + "[\"']",
+            ]
+            for pat in patterns {
+                if let m = regex(pat, in: html).first, let v = group(m, 1, in: html),
+                   let a = cleanAuthor(decodeEntities(v)) { return a }
+            }
+        }
+        let text = stripTags(html)
+        let labels = ["漫画作者", "原作者", "作者", "原作", "作画", "Author", "author"]
+        for label in labels {
+            let pat = label + "\\s*[:：]\\s*([^\\s|/，,。;；、]{1,40})"
+            if let m = regex(pat, in: text).first, let v = group(m, 1, in: text),
+               let a = cleanAuthor(v) { return a }
+        }
+        return nil
+    }
+    static func cleanAuthor(_ raw: String) -> String? {
+        var t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Cut trailing page furniture that sometimes sticks to the name.
+        for stop in ["更新", "状态", "类型", "分类", "简介", "最新章节", "连载", "完结", "人气", "收藏"] {
+            if let r = t.range(of: stop) { t = String(t[..<r.lowerBound]) }
+        }
+        t = t.trimmingCharacters(in: CharacterSet(charactersIn: " \t\n|/，,。;；、:：-—"))
+        guard t.count >= 1, t.count <= 40 else { return nil }
+        let generic = ["未知", "佚名", "无名", "管理员", "admin", "佚", "未知作者"]
+        if generic.contains(t.lowercased()) { return nil }
+        if t.contains("://") || t.contains("<") { return nil }
+        return t
+    }
+    /// Parse 「[作者] 标题」「【作者】标题」「作者 - 标题」「作者《标题》」
+    /// from a file / folder name. Returns the author and the cleaned title.
+    static func authorFromName(_ raw: String) -> (author: String?, title: String) {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let patterns = [
+            "^\\[([^\\]]{1,30})\\]\\s*(.+)$",
+            "^【([^】]{1,30})】\\s*(.+)$",
+            "^\\(([^)]{1,30})\\)\\s*(.+)$",
+            "^([^\\s《]{2,20})《(.+)》$",
+            "^([^\\s\\-–—]{2,20})\\s+[-–—]\\s+(.+)$",
+            "^([^\\s\\-–—]{2,20})\\s*—\\s*(.+)$",
+        ]
+        for pat in patterns {
+            guard let m = regex(pat, in: t).first,
+                  let aRaw = group(m, 1, in: t), let title = group(m, 2, in: t),
+                  let a = cleanAuthor(aRaw) else { continue }
+            // Don't mistake chapter/volume markers for an author.
+            if a.range(of: "^第?[0-9一二三四五六七八九十百千]+[话話章回卷册集]?$",
+                       options: .regularExpression) != nil { continue }
+            let cleaned = title.trimmingCharacters(in: .whitespaces)
+            if !cleaned.isEmpty { return (a, cleaned) }
+        }
+        return (nil, t)
+    }
+
     static func metaImage(_ html: String, base: URL) -> String? {
         if let m = regex("<meta[^>]+property=[\"']og:image[\"'][^>]+content=[\"']([^\"']+)[\"']", in: html).first,
            let u = group(m, 1, in: html) { return URL(string: decodeEntities(u), relativeTo: base)?.absoluteString }
